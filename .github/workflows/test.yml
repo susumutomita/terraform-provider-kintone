@@ -20,3 +20,16 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
       - run: go build ./...
+      - name: Terraform CLI loopback acceptance
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          curl --fail --silent --show-error --location --max-time 120 \
+            https://releases.hashicorp.com/terraform/1.14.8/terraform_1.14.8_linux_amd64.zip \
+            -o "$dir/terraform.zip"
+          echo "56a5d12f47cbc1c6bedb8f5426ae7d5df984d1929572c24b56f4c82e9f9bf709  $dir/terraform.zip" | sha256sum -c -
+          unzip -q "$dir/terraform.zip" terraform -d "$dir"
+          go build -o "$dir/terraform-provider-kintone" .
+          KINTONE_TEST_TERRAFORM="$dir/terraform" KINTONE_TEST_PROVIDER="$dir/terraform-provider-kintone" \
+            go test -race ./internal/provider -run '^TestTerraformSpaceCLI$' -count=1 -v
