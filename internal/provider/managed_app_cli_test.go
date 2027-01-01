@@ -27,6 +27,8 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		deleteManually, failDelete, failConfirm, foreign bool
 	}{
 		{name: "success"},
+		{name: "owned_private_change_refused"},
+		{name: "owned_delete_opt_out"},
 		{name: "field_failure", fail: "fields", after: true},
 		{name: "settings_failure", fail: "settings", after: true},
 		{name: "app_acl_failure", fail: "app_acl", after: true},
@@ -340,7 +342,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	}
 	put("cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
 	put("terraform.rc", []byte(fmt.Sprintf("provider_installation {\n dev_overrides {\n \"susumutomita/kintone\" = %q\n }\n direct {}\n}\n", filepath.Dir(provider))))
-	put("main.tf", []byte(`
+	config := `
 terraform {
  required_providers {
   kintone = { source = "susumutomita/kintone" }
@@ -385,7 +387,8 @@ resource "kintone_app" "fixture" {
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code="operator"},accessibility="WRITE"}]}])
  pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
 }
-`))
+`
+	put("main.tf", []byte(config))
 	run := func(want int, args ...string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -489,6 +492,30 @@ resource "kintone_app" "fixture" {
 		run(0, "apply", "-auto-approve")
 	}
 	run(0, "plan", "-detailed-exitcode")
+	if strings.HasSuffix(t.Name(), "/owned_private_change_refused") {
+		put("main.tf", []byte(strings.Replace(config, "app_name = \"Fixture app\"", "app_name = \"Fixture app\"\n is_private = false", 1)))
+		run(1, "plan", "-detailed-exitcode")
+		run(1, "apply", "-auto-approve")
+		mu.Lock()
+		if space["isPrivate"] != true || spaceCreates != 1 || appCreates != 1 || deletes != 0 {
+			t.Error("owned privacy mutation escaped guard")
+		}
+		mu.Unlock()
+		put("main.tf", []byte(config))
+		run(0, "plan", "-detailed-exitcode")
+	}
+	if strings.HasSuffix(t.Name(), "/owned_delete_opt_out") {
+		put("main.tf", []byte(strings.Replace(config, "delete_on_destroy = true", "delete_on_destroy = false", 1)))
+		run(0, "apply", "-auto-approve")
+		run(1, "destroy", "-auto-approve")
+		mu.Lock()
+		if deletes != 0 || !appExists {
+			t.Error("deletion opt-out did not preserve space")
+		}
+		mu.Unlock()
+		put("main.tf", []byte(config))
+		run(0, "apply", "-auto-approve")
+	}
 	mu.Lock()
 	if spaceCreates != 1 || appCreates != 1 || deploys != 1 || inserts != 1 || liveRevision+1 != revision || string(live["record"]) == string(preview["record"]) {
 		t.Error("managed lifecycle duplicated creation/deploy/roster or lost pending ACL")

@@ -130,7 +130,7 @@ and replace the configuration resource without discarding the space-owned
 app identity. See [examples/managed-app/main.tf](examples/managed-app/main.tf).
 The earlier draft-only managed_space_json and allow_checkpoint_resume
 attributes are replaced; they were never released. The default standalone
-app and ordinary space mode are unchanged.
+app and ordinary space mode are unchanged. An owned-app space must remain private; a request to make it public is rejected before any remote write. Explicitly disabling deletion later remains possible and prevents destruction.
 
 - `managed_fields_json`: ordered array of objects with `type`, `code`,
   `label`, optional `required`, `unique` (text only), and `options` (ordered

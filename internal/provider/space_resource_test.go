@@ -131,3 +131,27 @@ func TestSpaceImportIsNotSupported(t *testing.T) {
 		t.Fatal("existing spaces must not be adopted for destruction")
 	}
 }
+
+func TestOwnedSpacePrivacyRejectedBeforeUpdate(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeSpaceAPI{current: kintone.Space{Settings: kintone.SpaceSettings{Private: true}}}
+	r := SpaceResource{client: f}
+	var sr resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sr)
+	prior := spaceModel{ID: types.StringValue("42"), AppName: types.StringValue("fixture"), AppStatus: types.StringValue("created"), Private: types.BoolValue(true), Members: types.SetNull(spaceMemberType)}
+	state := tfsdk.State{Schema: sr.Schema}
+	if d := state.Set(ctx, prior); d.HasError() {
+		t.Fatal(d)
+	}
+	desired := prior
+	desired.Private = types.BoolValue(false)
+	plan := tfsdk.Plan{Schema: sr.Schema}
+	if d := plan.Set(ctx, desired); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() || !f.current.Settings.Private || f.ref.Identity.ID != "" {
+		t.Fatal("owned privacy guard did not stop remote update")
+	}
+}

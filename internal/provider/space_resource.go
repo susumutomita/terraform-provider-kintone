@@ -32,6 +32,7 @@ type spaceAPI interface {
 type SpaceResource struct{ client spaceAPI }
 
 var _ resource.ResourceWithConfigure = &SpaceResource{}
+var _ resource.ResourceWithModifyPlan = &SpaceResource{}
 
 func NewSpaceResource() resource.Resource { return &SpaceResource{} }
 func (r *SpaceResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -320,6 +321,21 @@ func (r *SpaceResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	}
 }
 
+// Owned-app scope is intentionally private for the entire lifecycle.
+// Reject the setting during planning, not after it has changed remotely.
+func (r *SpaceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var m spaceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !m.AppName.IsUnknown() && m.AppName.ValueString() != "" && !m.Private.IsUnknown() && !m.Private.IsNull() && !m.Private.ValueBool() {
+		resp.Diagnostics.AddError("Owned app requires a private space", "The same dedicated private space must remain private for configuration and cleanup. No remote change is allowed.")
+	}
+}
 func (r *SpaceResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var m, prior spaceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
@@ -328,6 +344,11 @@ func (r *SpaceResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	normalizeSpaceAppDefaults(&prior)
+	if prior.AppName.ValueString() != "" && (m.Private.IsUnknown() || m.Private.IsNull() || !m.Private.ValueBool()) {
+		resp.Diagnostics.AddError("Owned app requires a private space", "Refusing remote update that breaks the recorded space scope.")
+		return
+	}
+
 	if prior.DeleteAcknowledged.ValueBool() || prior.AppName.ValueString() != "" && prior.AppStatus.ValueString() != "created" {
 		resp.Diagnostics.AddError("Space lifecycle not confirmed", "Inspect retained identifiers before updating.")
 		return
