@@ -30,6 +30,10 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		{name: "restore_deployed_and_roster"},
 		{name: "restore_pending_only"},
 		{name: "restore_unrelated_preview_refused"},
+		{name: "restore_moved_app_refused"},
+		{name: "restore_deploy_processing"},
+		{name: "restore_deploy_unknown"},
+		{name: "restore_enable_after_play"},
 		{name: "owned_private_change_refused"},
 		{name: "owned_delete_opt_out"},
 		{name: "field_failure", fail: "fields", after: true},
@@ -77,7 +81,8 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	restore := strings.Contains(t.Name(), "/restore_")
 	var recordIDs, recordRevisions []string
 	var updates, recordDeletes, writes int
-	var unrelatedPending bool
+	var unrelatedPending, movedApp bool
+	var restoreDeployPolls int
 	preview, live := map[string]json.RawMessage{"app": json.RawMessage(`[]`), "record": json.RawMessage(`[]`), "field": json.RawMessage(`[]`)}, map[string]json.RawMessage{}
 	deploymentStatus := ""
 	const password = "SYNTHETIC_MANAGED_TEST_MARKER"
@@ -224,6 +229,15 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				}
 			}
 			deploys++
+			if deploys == 2 && (strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_unknown")) {
+				deploymentStatus = ""
+				if strings.HasSuffix(t.Name(), "restore_deploy_processing") {
+					deploymentStatus = "PROCESSING"
+				}
+				w.WriteHeader(503)
+				reply(map[string]string{"code": "MOCK_RESPONSE_LOST"})
+				return
+			}
 			if !restore && deploys != 1 {
 				t.Error("deployment repeated")
 			}
@@ -245,6 +259,18 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				return
 			}
 			a := []map[string]string{}
+			if deploymentStatus == "PROCESSING" && deploys == 2 {
+				restoreDeployPolls++
+				if restoreDeployPolls >= 2 {
+					liveRevision = revision
+					liveName, liveDescription = name, description
+					liveFields = fields
+					for k, v := range preview {
+						live[k] = v
+					}
+					deploymentStatus = "SUCCESS"
+				}
+			}
 			if deploymentStatus != "" {
 				a = append(a, map[string]string{"app": "42", "status": deploymentStatus})
 			}
@@ -254,7 +280,11 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				notVisible()
 				return
 			}
-			reply(map[string]any{"appId": "42", "spaceId": "20", "threadId": "30", "creator": map[string]string{"code": "operator"}})
+			spaceID := "20"
+			if movedApp {
+				spaceID = "98"
+			}
+			reply(map[string]any{"appId": "42", "spaceId": spaceID, "threadId": "30", "creator": map[string]string{"code": "operator"}})
 		case "GET /k/v1/app/settings.json":
 			if !appExists || !deployed {
 				notVisible()
@@ -451,7 +481,11 @@ resource "kintone_app" "fixture" {
 		config = strings.Replace(config, `managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])`, `managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}, {title={value="second"},category={value="two"},tags={value=["b"]}}])`, 1)
 		config = strings.Replace(config, `viewable=true,editable=true}]}])`, `viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true,deletable=true}]}])`, 1)
 	}
-	put("main.tf", []byte(config))
+	if strings.HasSuffix(t.Name(), "restore_enable_after_play") {
+		put("main.tf", []byte(strings.Replace(config, "restore_after_play = true", "restore_after_play = false", 1)))
+	} else {
+		put("main.tf", []byte(config))
+	}
 	run := func(want int, args ...string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -583,7 +617,10 @@ resource "kintone_app" "fixture" {
 		mu.Lock()
 		beforeWrites := writes
 		originalPending := preview["record"]
-		if strings.HasSuffix(t.Name(), "restore_deployed_and_roster") {
+		fullRestore := strings.HasSuffix(t.Name(), "restore_deployed_and_roster")
+		deployRetry := strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_unknown")
+		enableRestore := strings.HasSuffix(t.Name(), "restore_enable_after_play")
+		if fullRestore || deployRetry {
 			liveName = "Changed"
 			name = liveName
 			liveRevision++
@@ -596,14 +633,33 @@ resource "kintone_app" "fixture" {
 			recordRevisions[0] = "2"
 			records[1]["title"] = struct{ Value json.RawMessage }{json.RawMessage(`"extra"`)}
 			recordIDs[1], recordRevisions[1] = "99", "3"
+		} else if enableRestore {
+			records[0]["category"] = struct{ Value json.RawMessage }{json.RawMessage(`"two"`)}
+			recordRevisions[0] = "2"
 		} else if strings.HasSuffix(t.Name(), "restore_pending_only") {
 			preview["record"] = json.RawMessage(`[]`)
 			revision++
+		} else if strings.HasSuffix(t.Name(), "restore_moved_app_refused") {
+			movedApp = true
 		} else {
 			unrelatedPending = true
 			revision++
 		}
 		mu.Unlock()
+		if enableRestore {
+			put("main.tf", []byte(config))
+		}
+		if strings.HasSuffix(t.Name(), "restore_moved_app_refused") {
+			run(1, "plan", "-detailed-exitcode")
+			run(1, "apply", "-auto-approve")
+			run(1, "destroy", "-auto-approve")
+			mu.Lock()
+			defer mu.Unlock()
+			if writes != beforeWrites || space == nil || !appExists {
+				t.Error("ownership loss was mutated")
+			}
+			return
+		}
 		if strings.HasSuffix(t.Name(), "restore_unrelated_preview_refused") {
 			run(1, "plan", "-detailed-exitcode")
 			run(1, "apply", "-auto-approve")
@@ -611,20 +667,42 @@ resource "kintone_app" "fixture" {
 			if writes != beforeWrites {
 				t.Error("unrelated preview was rewritten")
 			}
-			unrelatedPending = false
-			revision--
 			mu.Unlock()
+			// Do not repair or deploy unrelated preview; direct destroy must
+			// still reach the independently verified owning-space lifecycle.
 		} else {
 			run(2, "plan", "-detailed-exitcode")
+			if deployRetry {
+				run(1, "apply", "-auto-approve")
+				if strings.HasSuffix(t.Name(), "restore_deploy_unknown") {
+					run(1, "apply", "-auto-approve")
+					mu.Lock()
+					if deploys != 2 {
+						t.Error("unknown deployment was submitted again")
+					}
+					mu.Unlock()
+					run(0, "destroy", "-auto-approve")
+					mu.Lock()
+					defer mu.Unlock()
+					if space != nil || appExists || deletes != 1 {
+						t.Error("unknown deployment safe cleanup mismatch")
+					}
+					return
+				}
+			}
 			run(0, "apply", "-auto-approve")
 			run(0, "plan", "-detailed-exitcode")
 			mu.Lock()
 			if string(preview["record"]) != string(originalPending) {
 				t.Error("pending ACL not restored")
 			}
-			if strings.HasSuffix(t.Name(), "restore_deployed_and_roster") {
+			if fullRestore || deployRetry {
 				if deploys != 2 || updates != 1 || inserts != 2 || recordDeletes != 1 || len(records) != 2 || liveName != "Fixture app" {
 					t.Error("restoration mismatch")
+				}
+			} else if enableRestore {
+				if updates != 1 || deploys != 1 || inserts != 1 || recordDeletes != 0 {
+					t.Error("explicit opt-in did not restore on same apply")
 				}
 			} else if deploys != 1 || updates != 0 || inserts != 1 || recordDeletes != 0 {
 				t.Error("preview-only restoration deployed or mutated records")

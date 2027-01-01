@@ -387,7 +387,7 @@ func (r *AppResource) Update(ctx context.Context, req resource.UpdateRequest, re
 				resp.Diagnostics.AddError("Owned app identity/fields cannot be changed by roster reset", "Use a new dedicated space for field schema changes.")
 				return
 			}
-			if !sameManagedConfiguration(m, prior) || prior.ManagedDrift.ValueString() != "[]" || prior.InitialStage.ValueString() != "complete" {
+			if !prior.RestoreAfterPlay.ValueBool() || !sameManagedConfiguration(m, prior) || prior.ManagedDrift.ValueString() != "[]" || prior.InitialStage.ValueString() != "complete" {
 				r.restoreManaged(ctx, m, prior, p, resp)
 				return
 			}

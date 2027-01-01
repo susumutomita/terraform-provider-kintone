@@ -15,7 +15,7 @@ import (
 
 type restoreAPI interface {
 	ObserveOwnedDrift(context.Context, kintone.OwnedApp, kintone.ManagedAppSpec) (kintone.OwnedDrift, error)
-	RestoreOwnedApp(context.Context, kintone.OwnedApp, kintone.ManagedAppSpec, func(kintone.ManagedProgress) error) error
+	RestoreOwnedApp(context.Context, kintone.OwnedApp, kintone.ManagedAppSpec, kintone.ManagedProgress, func(kintone.ManagedProgress) error) error
 }
 
 func isRestorationStage(stage string) bool {
@@ -43,12 +43,24 @@ func (r *AppResource) readRestoreDrift(ctx context.Context, m appModel, resp *re
 		return
 	}
 	drift, err := c.ObserveOwnedDrift(ctx, ref, s)
+	if m.InitialStage.ValueString() == "restore_deploy_submitting" && drift.OwnershipVerified {
+		// Resume status verification even when the partially restored preview
+		// no longer has the initial drift's revision delta.
+		m.ManagedDrift = types.StringValue(`["unfinished_checkpoint"]`)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+		return
+	}
 	if err != nil {
-		if errors.Is(err, kintone.ErrOwnedAppNotVisible) {
-			resp.Diagnostics.AddWarning("Managed app not visible", fmt.Sprintf("App %s remains recorded by its owning space. Do not recreate.", ref.AppID))
+		if !drift.OwnershipVerified {
+			resp.Diagnostics.AddError("Owned app identity not confirmed", fmt.Sprintf("App %s: %s; restoration and destruction blocked until ownership is established.", ref.AppID, err.Error()))
 			return
 		}
-		resp.Diagnostics.AddError("Cannot establish safe restoration", fmt.Sprintf("App %s: %s", ref.AppID, err.Error()))
+		// Preserve the parent-owned identity so destroy can still reach its
+		// independent ownership checks. Normal apply remains blocked by
+		// ModifyPlan, rather than returning a misleading no-op success.
+		m.ManagedDrift = types.StringValue(`["restoration_blocked"]`)
+		resp.Diagnostics.AddWarning("Cannot establish safe restoration", fmt.Sprintf("App %s: %s; no restoration writes are permitted.", ref.AppID, err.Error()))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 		return
 	}
 	labels := drift.Labels()
@@ -72,6 +84,10 @@ func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	if resp.Diagnostics.HasError() || !enabledManaged(m) || !m.RestoreAfterPlay.ValueBool() || m.ManagedSpace.IsUnknown() {
 		return
 	}
+	if prior.ManagedDrift.ValueString() == `["restoration_blocked"]` {
+		resp.Diagnostics.AddError("Cannot establish safe restoration", "Inspect the owned app's preview, identity and effective privileges. No restoration writes are permitted; destroying a positively verified dedicated space remains possible.")
+		return
+	}
 	if !m.ManagedSpace.Equal(prior.ManagedSpace) {
 		return
 	} // parent replacement retains own lifecycle
@@ -79,7 +95,7 @@ func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 		resp.Diagnostics.AddError("Field schema changes require a new dedicated space", "Roster restoration does not rewrite fields.")
 		return
 	}
-	if prior.ManagedDrift.ValueString() == "[]" && sameManagedConfiguration(m, prior) && !isRestorationStage(prior.InitialStage.ValueString()) {
+	if prior.RestoreAfterPlay.ValueBool() && prior.ManagedDrift.ValueString() == "[]" && sameManagedConfiguration(m, prior) && !isRestorationStage(prior.InitialStage.ValueString()) {
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("managed_drift"), types.StringValue("[]"))...)
@@ -108,7 +124,12 @@ func (r *AppResource) restoreManaged(ctx context.Context, m, prior appModel, rig
 	m.ID = prior.ID
 	m.InitialRecordIDs = prior.InitialRecordIDs
 	m.ManagedRevision = prior.ManagedRevision
-	err = c.RestoreOwnedApp(ctx, ref, s, func(p kintone.ManagedProgress) error {
+	if prior.InitialStage.ValueString() == "restore_deploy_submitting" && !sameManagedConfiguration(m, prior) {
+		resp.Diagnostics.AddError("Deployment outcome unconfirmed", "Keep the exact desired configuration until the recorded deployment is resolved.")
+		return
+	}
+	priorProgress := kintone.ManagedProgress{AppID: prior.ID.ValueString(), Revision: prior.ManagedRevision.ValueString(), Stage: prior.InitialStage.ValueString()}
+	err = c.RestoreOwnedApp(ctx, ref, s, priorProgress, func(p kintone.ManagedProgress) error {
 		m.ID = types.StringValue(p.AppID)
 		m.ManagedRevision = types.StringValue(p.Revision)
 		m.InitialStage = types.StringValue(p.Stage)

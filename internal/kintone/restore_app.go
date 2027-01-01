@@ -301,8 +301,9 @@ func (c *Client) readOwnedRoster(ctx context.Context, id string, s ManagedAppSpe
 }
 
 type OwnedDrift struct {
-	Definition RestorePlan
-	Roster     RosterPlan
+	OwnershipVerified bool
+	Definition        RestorePlan
+	Roster            RosterPlan
 }
 
 func (d OwnedDrift) Labels() []string {
@@ -329,6 +330,7 @@ func (c *Client) ObserveOwnedDrift(ctx context.Context, ref OwnedApp, s ManagedA
 		}
 		return d, err
 	}
+	d.OwnershipVerified = true
 	live, err := c.readAppSnapshot(ctx, ref.AppID, false)
 	if err != nil {
 		return d, err
@@ -349,7 +351,7 @@ func (c *Client) ObserveOwnedDrift(ctx context.Context, ref OwnedApp, s ManagedA
 	return d, err
 }
 
-func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppSpec, checkpoint func(ManagedProgress) error) error {
+func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppSpec, prior ManagedProgress, checkpoint func(ManagedProgress) error) error {
 	if checkpoint == nil || ref.Space != s.Space || validID(ref.AppID) != nil {
 		return errors.New("invalid owned restoration")
 	}
@@ -361,6 +363,26 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		return err
 	}
 	id := ref.AppID
+	status := ""
+	if prior.Stage == "restore_deploy_submitting" {
+		if prior.AppID != id || !revisionPattern.MatchString(prior.Revision) {
+			return errors.New("invalid recorded deployment checkpoint")
+		}
+		var err error
+		status, err = c.deployStatus(ctx, id)
+		if err != nil {
+			return err
+		}
+		if status == "PROCESSING" {
+			if err = c.waitOwnedDeployment(ctx, id); err != nil {
+				return err
+			}
+			status = "SUCCESS"
+		}
+		if status != "SUCCESS" && status != "FAIL" && status != "CANCEL" {
+			return errors.New("previous restoration deployment outcome unknown; no repeat submission")
+		}
+	}
 	live, err := c.readAppSnapshot(ctx, id, false)
 	if err != nil {
 		return err
@@ -369,9 +391,32 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 	if err != nil {
 		return err
 	}
-	plan, err := PlanOwnedRestore(ref, s, live, preview)
-	if err != nil {
-		return err
+	var plan RestorePlan
+	if status != "" {
+		a, r, f := desiredACLs(s)
+		matches := func(x AppBaseline) bool {
+			return x.Revision == prior.Revision && sameRawMap(x.Settings, settingsWithDesired(s, live.Settings)) && matchFields(ref.Baseline.Fields, x.Fields, s.Fields) && equalACL("app", x.AppACL, a) && equalACL("record", x.RecordACL, r) && equalACL("field", x.FieldACL, f)
+		}
+		if !matches(preview) {
+			return errors.New("recorded deployment preview differs; no repeat submission")
+		}
+		switch status {
+		case "SUCCESS":
+			if !matches(live) {
+				return errors.New("recorded deployment success not confirmed by matching live revision")
+			}
+		case "FAIL", "CANCEL":
+			if !sameRawMap(otherSettings(live.Settings), otherSettings(preview.Settings)) || !sameRawMap(live.Fields, preview.Fields) {
+				return errors.New("unrelated changes after failed deployment")
+			}
+			plan.Deploy = true
+		}
+		plan.PendingWrite = s.Pending != nil
+	} else {
+		plan, err = PlanOwnedRestore(ref, s, live, preview)
+		if err != nil {
+			return err
+		}
 	}
 	p := ManagedProgress{AppID: id, Revision: preview.Revision, RecordIDs: []string{}}
 	save := func(stage string) error {
