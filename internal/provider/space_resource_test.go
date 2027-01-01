@@ -138,7 +138,11 @@ func TestOwnedSpacePrivacyRejectedBeforeUpdate(t *testing.T) {
 	r := SpaceResource{client: f}
 	var sr resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &sr)
-	prior := spaceModel{ID: types.StringValue("42"), AppName: types.StringValue("fixture"), AppStatus: types.StringValue("created"), Private: types.BoolValue(true), Members: types.SetNull(spaceMemberType)}
+	members, ds := types.SetValueFrom(ctx, spaceMemberType, []spaceMemberModel{{types.StringValue("USER"), types.StringValue("operator"), types.BoolValue(true), types.BoolValue(false)}})
+	if ds.HasError() {
+		t.Fatal(ds)
+	}
+	prior := spaceModel{ID: types.StringValue("42"), AppName: types.StringValue("fixture"), AppStatus: types.StringValue("created"), Private: types.BoolValue(true), Members: members}
 	state := tfsdk.State{Schema: sr.Schema}
 	if d := state.Set(ctx, prior); d.HasError() {
 		t.Fatal(d)
@@ -151,7 +155,7 @@ func TestOwnedSpacePrivacyRejectedBeforeUpdate(t *testing.T) {
 	}
 	resp := resource.UpdateResponse{State: state}
 	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &resp)
-	if !resp.Diagnostics.HasError() || !f.current.Settings.Private || f.ref.Identity.ID != "" {
+	if !resp.Diagnostics.HasError() || resp.Diagnostics[0].Summary() != "Owned app requires a private space" || !f.current.Settings.Private || f.ref.Identity.ID != "" {
 		t.Fatal("owned privacy guard did not stop remote update")
 	}
 }
