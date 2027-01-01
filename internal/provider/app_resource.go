@@ -33,6 +33,7 @@ type AppResource struct{ client appAPI }
 
 var _ resource.ResourceWithConfigure = &AppResource{}
 var _ resource.ResourceWithImportState = &AppResource{}
+var _ resource.ResourceWithModifyPlan = &AppResource{}
 
 func NewAppResource() resource.Resource { return &AppResource{} }
 
@@ -51,6 +52,8 @@ type appModel struct {
 	RecordRights     types.String `tfsdk:"record_rights_json"`
 	FieldRights      types.String `tfsdk:"field_rights_json"`
 	PendingACL       types.String `tfsdk:"pending_acl_json"`
+	RestoreAfterPlay types.Bool   `tfsdk:"restore_after_play"`
+	ManagedDrift     types.String `tfsdk:"managed_drift"`
 	ManagedRevision  types.String `tfsdk:"managed_revision"`
 	InitialStage     types.String `tfsdk:"initial_stage"`
 }
@@ -98,10 +101,12 @@ func (r *AppResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 		"id":                      schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		"managed_app_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Reference kintone_space.app_reference_json; managed app identity is created and owned by the space, this resource initializes it without app creation."},
 		"managed_fields_json":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Managed-space fields (text, dropdown, radio, checkbox and multi-select). Creation only in this phase."},
-		"managed_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Synthetic initial records for managed-space mode. Values are in state; do not use personal data."},
+		"managed_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), Description: "Synthetic initial records for managed-space mode. Values are in state; do not use personal data."},
 		"record_rights_json":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed record ACL, including filterCond."},
 		"field_rights_json":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed field ACL."},
 		"pending_acl_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), Description: "Intentional preview-only ACL: kind record or field, rights array. Never automatically deployed."},
+		"restore_after_play":      b("Explicitly restore the declared settings and synthetic roster of this space-owned disposable app. Default false retains preview-protection behavior."),
+		"managed_drift":           schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Names of observed drift categories, without copying record data into state."},
 		"managed_revision":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Last acknowledged app revision at initialization; not a health check."},
 		"initial_fields_json":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of text field definitions (code, label, required, unique). Not reconciled on refresh. Changing this requires replacement, which default destroy protection blocks."},
 		"initial_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of synthetic record objects. Stored in state despite sensitive display. Never use customer data. Not reseeded on update."},
@@ -210,6 +215,7 @@ func (r *AppResource) Create(ctx context.Context, req resource.CreateRequest, re
 	}
 	m.InitialRecordIDs = types.StringValue("[]")
 	m.ManagedRevision = types.StringValue("")
+	m.ManagedDrift = types.StringValue("[]")
 	if enabledManaged(m) {
 		r.createManaged(ctx, m, p, resp)
 		return
@@ -274,6 +280,11 @@ func (r *AppResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 	if enabledManaged(m) {
+		if m.RestoreAfterPlay.ValueBool() && (m.InitialStage.ValueString() == "complete" || isRestorationStage(m.InitialStage.ValueString())) {
+			r.readRestoreDrift(ctx, m, resp)
+			return
+		}
+
 		if m.InitialStage.ValueString() != "complete" {
 			resp.Diagnostics.AddWarning("Managed app initialization incomplete", fmt.Sprintf("App %s remains in state at checkpoint %s. No automatic repeated creation; check identity and checkpoint before recovery.", m.ID.ValueString(), m.InitialStage.ValueString()))
 			return
@@ -367,7 +378,25 @@ func (r *AppResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 	if enabledManaged(m) {
-		// Phase 3 will implement scoped restoration; until then do not deploy
+		if m.RestoreAfterPlay.ValueBool() {
+			if prior.InitialStage.ValueString() != "complete" && !isRestorationStage(prior.InitialStage.ValueString()) {
+				resp.Diagnostics.AddError("Incomplete initialization", "Retry the configuration resource on its recorded app before restoration.")
+				return
+			}
+			if !m.ManagedSpace.Equal(prior.ManagedSpace) || !m.ManagedFields.Equal(prior.ManagedFields) {
+				resp.Diagnostics.AddError("Owned app identity/fields cannot be changed by roster reset", "Use a new dedicated space for field schema changes.")
+				return
+			}
+			if !sameManagedConfiguration(m, prior) || prior.ManagedDrift.ValueString() != "[]" || prior.InitialStage.ValueString() != "complete" {
+				r.restoreManaged(ctx, m, prior, p, resp)
+				return
+			}
+			m.ManagedDrift = types.StringValue("[]")
+			resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+			return
+		}
+
+		// Without explicit restoration, do not deploy
 		// intentional or unrelated preview settings, even for this opt-in mode.
 		if !sameManagedConfiguration(m, prior) {
 			resp.Diagnostics.AddError("Managed app reconciliation not implemented", "Managed app settings changed; no preview writes or deployment performed. Reconciliation is the next phase.")
