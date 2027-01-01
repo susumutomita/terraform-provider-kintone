@@ -114,3 +114,40 @@ See `examples/space/main.tf` for a generic configuration with deletion opt-in. R
 - [Delete space](https://cybozu.dev/ja/kintone/docs/rest-api/spaces/delete-space/)
 
 Phase 1 has local TLS mock and resource-state tests. Real kintone and complete app lifecycle are unverified. No production tenant should be used for testing.
+
+## Managed app in a private space (phase 2)
+
+The optional `managed_space_json` attribute of `kintone_app` opts in to the
+new app initialization mode. Reference the identity of a space created by the
+same Terraform configuration. The provider verifies tenant origin, space ID,
+original thread, creator, privacy, and the provisioning user's administrative
+membership before creation; the live app's placement and creator are checked
+after deployment. See [examples/managed-app/main.tf](examples/managed-app/main.tf).
+The legacy standalone app and its default preview protection are unchanged.
+
+- `managed_fields_json`: ordered input array of objects with `type`, `code`,
+  `label`, optional `required`, `unique` (text only), and `options` (ordered
+  choice labels). Supported: SINGLE_LINE_TEXT, DROP_DOWN, RADIO_BUTTON,
+  CHECK_BOX, MULTI_SELECT. RADIO_BUTTON defaults to the first configured option.
+- `rights`: complete ordered deployed app ACL, as before.
+- `record_rights_json`: ordered record permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-record-permissions/), including `filterCond`.
+- `field_rights_json`: ordered field permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-field-permissions/).
+- `managed_records_json`: synthetic records only; each field is an object with
+  `value` (string, or array of strings for checkbox/multi-select).
+- `pending_acl_json`: null or object with `kind` ("record" or "field") and
+  `rights` (same array shape as above). This is saved **after** the single
+  deployment and record readback; it must differ from the deployed ACL.
+  It remains in preview, never published automatically.
+
+Inputs are validated before creation. Each revision-changing call uses the
+previous returned revision. A live app, fields, all three deployed ACL types,
+records, and intentional pending ACL are read back. Existing state and IDs are
+checkpointed after each acknowledged stage; on errors the provider stops rather
+than blindly creating another app or inserting the roster twice. Unknown
+outcomes and Terraform's tainted-create semantics mean automatic recovery
+after a failed creation is **not yet supported**. Inspect the preserved ID,
+revision, stage and record IDs before retrying. Managed-app drift restoration
+and parent-space cascade cleanup are the next phase; this phase does not
+enable independent app deletion or relax the existing retain-on-destroy guard.
+JavaScript is not supported in this phase. No real tenant has been tested;
+the ordinary CI uses a local TLS fake and actual Terraform executable.

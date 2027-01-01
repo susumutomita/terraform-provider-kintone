@@ -44,6 +44,13 @@ type appModel struct {
 	InitialFields    types.String `tfsdk:"initial_fields_json"`
 	InitialRecords   types.String `tfsdk:"initial_records_json"`
 	InitialRecordIDs types.String `tfsdk:"initial_record_ids_json"`
+	ManagedSpace     types.String `tfsdk:"managed_space_json"`
+	ManagedFields    types.String `tfsdk:"managed_fields_json"`
+	ManagedRecords   types.String `tfsdk:"managed_records_json"`
+	RecordRights     types.String `tfsdk:"record_rights_json"`
+	FieldRights      types.String `tfsdk:"field_rights_json"`
+	PendingACL       types.String `tfsdk:"pending_acl_json"`
+	ManagedRevision  types.String `tfsdk:"managed_revision"`
 	InitialStage     types.String `tfsdk:"initial_stage"`
 }
 type rightModel struct {
@@ -88,6 +95,13 @@ func (r *AppResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 	}
 	resp.Schema = schema.Schema{Description: "Manages app name, description and the complete ordered application ACL. Deploy publishes ALL pending app settings. Exclusive ownership of the preview is required. Optional creation-only text fields and synthetic records. No tenant lifecycle or remote deletion.", Attributes: map[string]schema.Attribute{
 		"id":                      schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+		"managed_space_json":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Identity of a newly created private kintone_space. Reference its recorded origin, ID, thread, creator and created flag; null preserves legacy mode."},
+		"managed_fields_json":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Managed-space fields (text, dropdown, radio, checkbox and multi-select). Creation only in this phase."},
+		"managed_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Synthetic initial records for managed-space mode. Values are in state; do not use personal data."},
+		"record_rights_json":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed record ACL, including filterCond."},
+		"field_rights_json":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed field ACL."},
+		"pending_acl_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), Description: "Intentional preview-only ACL: kind record or field, rights array. Never automatically deployed."},
+		"managed_revision":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Last acknowledged app revision at initialization; not a health check."},
 		"initial_fields_json":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of text field definitions (code, label, required, unique). Not reconciled on refresh. Changing this requires replacement, which default destroy protection blocks."},
 		"initial_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of synthetic record objects. Stored in state despite sensitive display. Never use customer data. Not reseeded on update."},
 		"initial_record_ids_json": schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "JSON IDs recorded during initial fixture insertion. Not a current data inventory."},
@@ -194,6 +208,15 @@ func (r *AppResource) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 	m.InitialRecordIDs = types.StringValue("[]")
+	m.ManagedRevision = types.StringValue("")
+	if enabledManaged(m) {
+		r.createManaged(ctx, m, p, resp)
+		return
+	}
+	if hasManagedConfig(m) {
+		resp.Diagnostics.AddError("Managed space required", "Managed fields, records and ACLs require managed_space_json.")
+		return
+	}
 	m.InitialStage = types.StringValue("creating")
 	if len(fields) > 0 || len(records) > 0 {
 		client, ok := r.client.(interface {
@@ -249,6 +272,37 @@ func (r *AppResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if enabledManaged(m) {
+		if m.InitialStage.ValueString() != "complete" {
+			resp.Diagnostics.AddError("Managed app initialization incomplete", fmt.Sprintf("App %s remains in state at checkpoint %s. Inspect before retrying; no automatic repeated creation.", m.ID.ValueString(), m.InitialStage.ValueString()))
+			return
+		}
+		managed, ok := r.client.(managedAppAPI)
+		if !ok {
+			resp.Diagnostics.AddError("Managed mode unsupported", "Provider client does not implement managed app operations.")
+			return
+		}
+		space, err := managedSpace(m)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid managed space identity", err.Error())
+			return
+		}
+		kind, err := pendingKind(m)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid pending ACL", err.Error())
+			return
+		}
+		observed, err := managed.ReadManagedApp(ctx, m.ID.ValueString(), space, kind)
+		if err != nil {
+			resp.Diagnostics.AddError("Managed app read failed", fmt.Sprintf("App %s: %s", m.ID.ValueString(), err.Error()))
+			return
+		}
+		m.RecordRights = refreshACL("record", m.RecordRights, observed.RecordRights)
+		m.FieldRights = refreshACL("field", m.FieldRights, observed.FieldRights)
+		if observed.Pending != nil {
+			m.PendingACL = refreshPending(m.PendingACL, observed.Pending)
+		}
+	}
 	name, description, e := r.client.ReadApp(ctx, m.ID.ValueString())
 	if e != nil {
 		resp.Diagnostics.AddError("Cannot read app", e.Error())
@@ -291,6 +345,7 @@ func (r *AppResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	if m.Retain.IsNull() {
 		m.Retain = types.BoolValue(false)
 	}
+	normalizeManagedDefaults(&m)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 func (r *AppResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -304,6 +359,20 @@ func (r *AppResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	p, ds := payload(ctx, m)
 	resp.Diagnostics.Append(ds...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if enabledManaged(m) {
+		// Phase 3 will implement scoped restoration; until then do not deploy
+		// intentional or unrelated preview settings, even for this opt-in mode.
+		if !sameManagedConfiguration(m, prior) || prior.InitialStage.ValueString() != "complete" {
+			resp.Diagnostics.AddError("Managed app reconciliation not implemented", "Managed app settings changed; no preview writes or deployment performed. Reconciliation is the next phase.")
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+		return
+	}
+	if hasManagedConfig(m) {
+		resp.Diagnostics.AddError("Managed space required", "Managed fields, records and ACLs require managed_space_json.")
 		return
 	}
 	if m.Name.Equal(prior.Name) && m.Description.Equal(prior.Description) && m.Rights.Equal(prior.Rights) {
