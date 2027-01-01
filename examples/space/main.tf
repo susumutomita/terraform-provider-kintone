@@ -26,5 +26,6 @@ resource "kintone_space" "fixture" {
     entity_type = "USER"
     entity_code = var.operator_login
     is_admin    = true
+    include_subs = false
   }]
 }

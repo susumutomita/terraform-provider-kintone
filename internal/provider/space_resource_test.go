@@ -68,6 +68,16 @@ func TestSpaceResourceStateLifecycle(t *testing.T) {
 	if !got.Created.ValueBool() || got.ID.ValueString() != "42" || got.Thread.ValueString() != "7" || got.Origin.ValueString() != f.Origin() {
 		t.Fatal("creation identity not checkpointed")
 	}
+	f.readErr = kintone.ErrSpaceNotFound
+	invisible := resource.ReadResponse{State: create.State}
+	r.Read(ctx, resource.ReadRequest{State: create.State}, &invisible)
+	if !invisible.Diagnostics.HasError() {
+		t.Fatal("invisible space was treated as deleted")
+	}
+	if ds := invisible.State.Get(ctx, &got); ds.HasError() || got.ID.ValueString() != "42" {
+		t.Fatal("invisible space identity lost")
+	}
+	f.readErr = nil
 	f.current.Settings.Name = "drifted"
 	read := resource.ReadResponse{State: create.State}
 	r.Read(ctx, resource.ReadRequest{State: create.State}, &read)

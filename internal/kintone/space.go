@@ -8,7 +8,7 @@ import (
 	"net/url"
 )
 
-var ErrSpaceNotFound = errors.New("space not found")
+var ErrSpaceNotFound = errors.New("space not visible; absence is not established")
 
 type SpaceIdentity struct {
 	ID       string
@@ -43,8 +43,9 @@ func (c *Client) ReadSpace(ctx context.Context, id string) (Space, error) {
 	if err := c.do(ctx, http.MethodGet, "/k/v1/space.json", q, nil, &response); err != nil {
 		var api *APIError
 		if errors.As(err, &api) && api.StatusCode == http.StatusNotFound && api.Code != "" {
-			// The mock contract uses a structured 404 for missing spaces.
-			// Real-tenant error semantics must be verified by the maintainer.
+			// A structured 404 can be either absence or lost visibility.
+			// Only an acknowledged delete of a verified identity in this
+			// call may use the subsequent 404 as additional evidence.
 			return s, ErrSpaceNotFound
 		}
 		return s, err
@@ -192,9 +193,6 @@ func (c *Client) DeleteManagedSpace(ctx context.Context, ref ManagedSpace, appro
 		return err
 	}
 	current, err := c.ReadSpace(ctx, ref.Identity.ID)
-	if errors.Is(err, ErrSpaceNotFound) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("space %s not confirmed absent: %w", ref.Identity.ID, err)
 	}

@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	"errors"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -69,12 +69,12 @@ func (r *SpaceResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 		Description: "Creates a normal kintone space from a template. Deletion is opt-in and restricted to the created space.",
 		Attributes: map[string]schema.Attribute{
 			"id": computed(), "origin": computed(), "creator": computed(), "default_thread_id": computed(),
-			"created_by_provider": schema.BoolAttribute{Computed: true},
+			"created_by_provider": schema.BoolAttribute{Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}},
 			"template_id":         schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"name":                schema.StringAttribute{Required: true},
 			"is_private":          b(true), "delete_on_destroy": b(false),
 			"members": schema.SetNestedAttribute{Required: true, NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-				"entity_type": schema.StringAttribute{Required: true}, "entity_code": schema.StringAttribute{Required: true}, "is_admin": b(false), "include_subs": b(false),
+				"entity_type": schema.StringAttribute{Required: true}, "entity_code": schema.StringAttribute{Required: true}, "is_admin": schema.BoolAttribute{Required: true}, "include_subs": schema.BoolAttribute{Required: true},
 			}}},
 		},
 	}
@@ -191,10 +191,6 @@ func (r *SpaceResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 	observed, err := r.client.ReadSpace(ctx, m.ID.ValueString())
-	if errors.Is(err, kintone.ErrSpaceNotFound) {
-		resp.State.RemoveResource(ctx)
-		return
-	}
 	if err != nil {
 		resp.Diagnostics.AddError("Space read failed", err.Error())
 		return

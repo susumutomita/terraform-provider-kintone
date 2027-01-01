@@ -37,7 +37,7 @@ func TestTerraformSpaceCLI(t *testing.T) {
 	var mu sync.Mutex
 	var state map[string]any
 	creates, deletes, updates := 0, 0, 0
-	failDelete := true
+	failDelete, hidden := true, false
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -78,7 +78,7 @@ func TestTerraformSpaceCLI(t *testing.T) {
 				write(400, map[string]string{"code": "MOCK_INVALID"})
 				return
 			}
-			if state == nil {
+			if state == nil || hidden {
 				write(404, map[string]string{"code": "MOCK_NOT_FOUND"})
 				return
 			}
@@ -143,6 +143,7 @@ resource "kintone_space" "fixture" {
     entity_type = "USER"
     entity_code = "fixture-admin"
     is_admin = true
+    include_subs = false
   }]
 }
 `))
@@ -191,6 +192,15 @@ resource "kintone_space" "fixture" {
 	mu.Unlock()
 	run(2, "plan", "-detailed-exitcode")
 	run(0, "apply", "-auto-approve")
+	run(0, "plan", "-detailed-exitcode")
+	mu.Lock()
+	hidden = true
+	mu.Unlock()
+	run(1, "plan", "-detailed-exitcode")
+	run(1, "destroy", "-auto-approve")
+	mu.Lock()
+	hidden = false
+	mu.Unlock()
 	run(0, "plan", "-detailed-exitcode")
 	run(1, "destroy", "-auto-approve")
 	run(0, "destroy", "-auto-approve")

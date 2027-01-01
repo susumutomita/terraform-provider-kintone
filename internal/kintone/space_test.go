@@ -13,7 +13,7 @@ import (
 // A private, synthetic space fixture. No requests leave the TLS test server.
 func TestManagedSpaceLifecycle(t *testing.T) {
 	var mu sync.Mutex
-	exists, rejectDelete, keepOnDelete := false, false, false
+	exists, rejectDelete, keepOnDelete, hidden := false, false, false, false
 	settings := SpaceSettings{Name: "fixture", Private: true, Members: []SpaceMember{sampleSpaceMember("USER", "operator", true)}}
 	deletes, writes := 0, 0
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +40,7 @@ func TestManagedSpaceLifecycle(t *testing.T) {
 			if r.URL.Query().Get("id") != "42" {
 				t.Error("unexpected ID")
 			}
-			if !exists {
+			if !exists || hidden {
 				w.WriteHeader(404)
 				fmt.Fprint(w, `{"code":"MOCK_SPACE_NOT_FOUND"}`)
 				return
@@ -132,6 +132,16 @@ func TestManagedSpaceLifecycle(t *testing.T) {
 	if deletes != 0 {
 		t.Error("unauthorized deletion sent")
 	}
+	hidden = true
+	mu.Unlock()
+	if err := c.DeleteManagedSpace(ctx, ref, true); err == nil {
+		t.Fatal("invisible resource was treated as absent")
+	}
+	mu.Lock()
+	if deletes != 0 {
+		t.Error("delete attempted while identity invisible")
+	}
+	hidden = false
 	rejectDelete = true
 	mu.Unlock()
 	err = c.DeleteManagedSpace(ctx, ref, true)
@@ -151,8 +161,8 @@ func TestManagedSpaceLifecycle(t *testing.T) {
 	if err = c.DeleteManagedSpace(ctx, ref, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = c.DeleteManagedSpace(ctx, ref, true); err != nil {
-		t.Fatal(err)
+	if err = c.DeleteManagedSpace(ctx, ref, true); err == nil {
+		t.Fatal("absence before an acknowledged delete is unconfirmed")
 	}
 	mu.Lock()
 	if deletes != 3 || exists {
