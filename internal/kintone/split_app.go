@@ -215,7 +215,7 @@ func matchConfiguredField(raw json.RawMessage, f FormField) bool {
 			Index numberString `json:"index"`
 		} `json:"options"`
 	}
-	if json.Unmarshal(raw, &v) != nil || v.Type != f.Type || v.Code != f.Code || v.Label != f.Label || v.Required == nil || *v.Required != f.Required {
+	if json.Unmarshal(raw, &v) != nil || v.Type != f.Type || v.Code != f.Code || v.Label != f.Label || !requiredMatches(v.Required, f) {
 		return false
 	}
 	if f.Type == "SINGLE_LINE_TEXT" {
@@ -333,19 +333,16 @@ func (c *Client) deployStatus(ctx context.Context, id string) (string, error) {
 	}
 	return "", errors.New("unrecognized deployment status")
 }
-func (c *Client) waitOwnedDeployment(ctx context.Context, id string) error {
+
+// waitDeploymentIdle returns once no deployment of the app is running. What the
+// finished one achieved is read from the app itself, not from this status.
+func (c *Client) waitDeploymentIdle(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.deployTimeout)
 	defer cancel()
 	for {
 		status, err := c.deployStatus(ctx, id)
-		if err != nil {
+		if err != nil || status != "PROCESSING" {
 			return err
-		}
-		if status == "SUCCESS" {
-			return nil
-		}
-		if status != "PROCESSING" {
-			return errors.New("deployment completion not confirmed")
 		}
 		timer := time.NewTimer(c.pollInterval)
 		select {
@@ -432,7 +429,6 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 		if e != nil {
 			return e
 		}
-		entryPrefix := n
 		for _, step := range steps[n:] {
 			var rev string
 			switch step {
@@ -470,36 +466,21 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 				return err
 			}
 		}
-		status, err := c.deployStatus(ctx, id)
-		if err != nil {
+		// An earlier run may have submitted the deployment and lost the answer.
+		if err = c.waitDeploymentIdle(ctx, id); err != nil {
 			return err
 		}
-		switch status {
-		case "PROCESSING", "SUCCESS":
-			// A prior deploy may have succeeded even if the response was lost.
-			if err = c.waitOwnedDeployment(ctx, id); err != nil {
-				return err
-			}
-		case "FAIL", "CANCEL":
+		if _, err = c.settings(ctx, id, false); structuredNotVisible(err) {
+			// Nothing is running and the app is not live. The preview was just
+			// read back as exactly the initial plan, and the request names its
+			// revision, so submitting again cannot publish anything else.
 			if err = save("deployment_submitting"); err != nil {
 				return err
 			}
-			if err = c.deployAtRevision(ctx, id, p.Revision); err != nil {
-				return err
-			}
-		case "":
-			// Missing status is accepted for the original, positively observed
-			// initialization only. A fully configured retry with no status is
-			// ambiguous and must not submit another deployment.
-			if entryPrefix == len(steps) {
-				return errors.New("deployment submission cannot be established; inspect before retry")
-			}
-			if err = save("deployment_submitting"); err != nil {
-				return err
-			}
-			if err = c.deployAtRevision(ctx, id, p.Revision); err != nil {
-				return err
-			}
+			err = c.deployAtRevision(ctx, id, p.Revision)
+		}
+		if err != nil {
+			return err
 		}
 		if err = c.VerifyManagedApp(ctx, id, s.Space); err != nil {
 			return err

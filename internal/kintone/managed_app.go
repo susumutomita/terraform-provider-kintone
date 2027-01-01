@@ -323,10 +323,19 @@ func (c *Client) createAppInSpace(ctx context.Context, s ManagedAppSpec) (string
 	_ = json.Unmarshal(r.Revision, &rev)
 	return string(r.App), string(rev), nil
 }
+
+// sentRequired is the required flag to write. kintone radio buttons always
+// hold a value, so their flag is fixed.
+func sentRequired(f FormField) bool { return f.Required || f.Type == "RADIO_BUTTON" }
+
+// requiredMatches ignores the flag of radio buttons, which is not a choice.
+func requiredMatches(got *bool, f FormField) bool {
+	return f.Type == "RADIO_BUTTON" || got != nil && *got == f.Required
+}
 func fieldProperties(fields []FormField) map[string]any {
 	out := map[string]any{}
 	for _, f := range fields {
-		p := map[string]any{"type": f.Type, "code": f.Code, "label": f.Label, "required": f.Required}
+		p := map[string]any{"type": f.Type, "code": f.Code, "label": f.Label, "required": sentRequired(f)}
 		if f.Type == "SINGLE_LINE_TEXT" {
 			p["unique"] = f.Unique
 		} else {
@@ -582,8 +591,9 @@ func validateManagedAdministrator(s ManagedAppSpec) error {
 	// The creator's direct user entry or CREATOR must be first to preserve
 	// ordered precedence. Other entities may have more restrictive grants.
 	owner := rights[0]
-	if !((owner.Entity.Type == "USER" && owner.Entity.Code == s.Space.Identity.Creator) || (owner.Entity.Type == "CREATOR" && owner.Entity.Code == "")) || !owner.AppEditable || len(s.Records) > 0 && (!owner.RecordViewable || !owner.RecordAddable) {
-		return errors.New("first managed app ACL entry must preserve creator management and initial-record read/add rights")
+	if !((owner.Entity.Type == "USER" && owner.Entity.Code == s.Space.Identity.Creator) || (owner.Entity.Type == "CREATOR" && owner.Entity.Code == "")) || !owner.AppEditable || !owner.RecordViewable && !owner.RecordAddable || len(s.Records) > 0 && (!owner.RecordViewable || !owner.RecordAddable) {
+		// Get App, which establishes ownership, needs view or add rights even without records.
+		return errors.New("first managed app ACL entry must preserve creator management, record view or add, and both for initial records")
 	}
 	return nil
 }
@@ -627,7 +637,7 @@ func (c *Client) verifyManagedFields(ctx context.Context, id string, fields []Fo
 	}
 	for _, f := range fields {
 		v, ok := r.Properties[f.Code]
-		if !ok || v.Code != f.Code || v.Type != f.Type || v.Label != f.Label || v.Required == nil || *v.Required != f.Required {
+		if !ok || v.Code != f.Code || v.Type != f.Type || v.Label != f.Label || !requiredMatches(v.Required, f) {
 			return errors.New("deployed field readback differs")
 		}
 		if f.Type == "SINGLE_LINE_TEXT" {

@@ -173,18 +173,11 @@ recorded space/app IDs, exact origin and creation history; only after
 independent confirmation and cleanup should the maintainer reconcile the
 state and start a new disposable space. Do not blindly remove state, import
 an existing app, or retry an uncertain create. A revision sequence that
-does not match one revision per recognized write, unknown pending edits,
-or a fully configured preview with no positively identified deployment
-status also stops. In particular, if the last field ACL write succeeds but
-its response is lost and deployment status is unavailable, the next apply
-cannot establish whether a deployment was submitted. It must not deploy
-again. A maintainer should inspect the exact owned app ID, preview revision,
-and actual deployment status in the admin UI. If confirmed already deployed,
-retry against that same identity; if confirmed not deployed and the entire
-preview is the intended configuration, the maintainer may explicitly deploy
-it once and retry. If either cannot be established, leave the recorded
-identity alone or destroy the positively verified dedicated space; do not
-force app replacement. Verify response/visibility semantics against real
+does not match one revision per recognized write, or unknown pending edits
+before the first deployment, also stops. A lost deployment response does
+not: the next apply waits until no deployment is running, and submits the
+same revision again only if the app is still not live and the whole preview
+reads back as the configured one. Verify response/visibility semantics against real
 kintone before enabling this on a rehearsal tenant. A failed parent delete
 without acknowledgement and an ambiguous 404 likewise require inspection.
 
@@ -203,10 +196,17 @@ A subsequent ordinary plan reports drift categories; apply restores the
 declared deployed name/description and three ACL types, then reconciles
 the visible roster by unique key. It updates/deletes only exact observed
 record IDs and revisions in the verified owned app, inserts missing keys,
-and restores the intentional pending ACL last. Preview-only repairs never
-deploy. It refuses unexplained pending revisions before any deployment,
-unexpected fields, unrelated pending general settings, ownership mismatch,
-duplicate keys, incomplete readback and rosters exceeding 100 visible records.
+and restores the intentional pending ACL last. An empty list removes every
+visible record. Rows to remove go first, so that their unique values are
+free. Preview-only repairs never deploy.
+
+Settings that somebody saved without updating the app are never published.
+When the preview holds changes to fields or other settings, or more saved
+revisions than its visible differences explain, they are discarded first with
+[`revert`](https://kintone.dev/en/docs/kintone/rest-api/apps/deploy-app-settings/),
+and the preview must read back equal to the live app. It refuses deployed
+field changes, ownership mismatch, duplicate keys, incomplete readback and
+rosters exceeding 100 visible records.
 Already deployed unrelated settings are preserved. Managed field schema
 changes are not restored. To avoid deleting actual participant data, use this
 mode only for dedicated disposable synthetic exercises. The total count is
@@ -222,15 +222,11 @@ through the normal parent-owned cascade and inventory checks; a moved app
 or unverified parent stops. A 404 alone does not prove absence.
 
 A failed restoration retains the owned identity. An uncertain submitted
-deployment is checked against its recorded revision: wait if PROCESSING,
-accept SUCCESS only on matching live readback, retry only after FAIL/CANCEL
-with the exact unchanged target; unknown status stops. Retry only after checking
-the recorded stage and observed revisions; an unexplained revision or
-unconfirmed deployment may require a maintainer to inspect the exact preview
-and deployment status as above. It does not automatically redeploy unknown
-changes. JavaScript is not part of this step. Mock tests and ordinary
+deployment is settled by the next apply: it waits while one is running, goes
+on if the live app reads back as the recorded revision, and submits that
+revision again only if the preview is still exactly the same. JavaScript is not part of this step. Mock tests and ordinary
 Terraform CLI acceptance test the local contract only; actual tenant
-revision increments, effective ACLs and visibility semantics remain unverified.
+revision increments (also after a revert), effective ACLs and visibility semantics remain unverified.
 
 ## Maintainer-only real tenant acceptance
 
