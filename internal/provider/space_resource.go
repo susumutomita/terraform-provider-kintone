@@ -187,16 +187,16 @@ func (r *SpaceResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	}
 	if !m.Created.ValueBool() || m.Origin.ValueString() != r.client.Origin() ||
 		m.Creator.ValueString() != r.client.ProvisioningUser() || m.Thread.IsNull() || m.Thread.IsUnknown() {
-		resp.Diagnostics.AddError("Space ownership not confirmed", "Retaining state rather than adopting a different or unverified space.")
+		resp.Diagnostics.AddError("Space ownership not confirmed", fmt.Sprintf("Space %s: retaining state rather than adopting a different or unverified space.", m.ID.ValueString()))
 		return
 	}
 	observed, err := r.client.ReadSpace(ctx, m.ID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Space read failed", err.Error())
+		resp.Diagnostics.AddError("Space read failed", fmt.Sprintf("Space %s: %s", m.ID.ValueString(), err.Error()))
 		return
 	}
 	if err := kintone.VerifySpaceIdentity(observed.Identity, m.ref().Identity); err != nil {
-		resp.Diagnostics.AddError("Space identity changed", err.Error())
+		resp.Diagnostics.AddError("Space identity changed", fmt.Sprintf("Space %s: %s", m.ID.ValueString(), err.Error()))
 		return
 	}
 	resp.Diagnostics.Append(assignSpaceSettings(ctx, &m, observed.Settings)...)

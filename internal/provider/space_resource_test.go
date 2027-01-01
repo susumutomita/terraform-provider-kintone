@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -71,7 +72,7 @@ func TestSpaceResourceStateLifecycle(t *testing.T) {
 	f.readErr = kintone.ErrSpaceNotFound
 	invisible := resource.ReadResponse{State: create.State}
 	r.Read(ctx, resource.ReadRequest{State: create.State}, &invisible)
-	if !invisible.Diagnostics.HasError() {
+	if !invisible.Diagnostics.HasError() || !strings.Contains(invisible.Diagnostics[0].Detail(), "42") {
 		t.Fatal("invisible space was treated as deleted")
 	}
 	if ds := invisible.State.Get(ctx, &got); ds.HasError() || got.ID.ValueString() != "42" {
