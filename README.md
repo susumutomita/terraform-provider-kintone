@@ -175,7 +175,16 @@ state and start a new disposable space. Do not blindly remove state, import
 an existing app, or retry an uncertain create. A revision sequence that
 does not match one revision per recognized write, unknown pending edits,
 or a fully configured preview with no positively identified deployment
-status also stops. Verify response/visibility semantics against real
+status also stops. In particular, if the last field ACL write succeeds but
+its response is lost and deployment status is unavailable, the next apply
+cannot establish whether a deployment was submitted. It must not deploy
+again. A maintainer should inspect the exact owned app ID, preview revision,
+and actual deployment status in the admin UI. If confirmed already deployed,
+retry against that same identity; if confirmed not deployed and the entire
+preview is the intended configuration, the maintainer may explicitly deploy
+it once and retry. If either cannot be established, leave the recorded
+identity alone or destroy the positively verified dedicated space; do not
+force app replacement. Verify response/visibility semantics against real
 kintone before enabling this on a rehearsal tenant. A failed parent delete
 without acknowledgement and an ambiguous 404 likewise require inspection.
 

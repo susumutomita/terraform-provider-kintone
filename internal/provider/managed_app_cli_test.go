@@ -31,11 +31,15 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		{name: "settings_failure", fail: "settings", after: true},
 		{name: "app_acl_failure", fail: "app_acl", after: true},
 		{name: "record_acl_failure", fail: "record_acl", after: true},
-		{name: "field_acl_failure", fail: "field_acl", after: true},
+		{name: "field_acl_rejected", fail: "field_acl", after: false},
+		{name: "field_acl_unknown_deploy_status", fail: "field_acl", after: true},
+		{name: "field_acl_lost_confirmed_cancel", fail: "field_acl_confirmed", after: true},
 		{name: "deploy_rejected", fail: "deploy", after: false},
 		{name: "deploy_response_lost", fail: "deploy", after: true},
+		{name: "deploy_poll_failure", fail: "deploy_poll"},
 		{name: "record_response_lost", fail: "records", after: true},
 		{name: "record_rejected", fail: "records", after: false},
+		{name: "record_readback_failure", fail: "record_readback"},
 		{name: "pending_response_lost", fail: "pending", after: true},
 		{name: "app_identity_unknown", fail: "app_create", after: true},
 		{name: "space_identity_unknown", fail: "space_create", after: true},
@@ -74,10 +78,19 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 		reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		notVisible := func() { w.WriteHeader(404); reply(map[string]string{"code": "MOCK_NOT_VISIBLE"}) }
 		fail := func(stage string, when bool) bool {
-			if stage != failure || after != when || failed {
+			target := failure
+			if failure == "field_acl_confirmed" {
+				target = "field_acl"
+			}
+			if stage != target || after != when || failed {
 				return false
 			}
 			failed = true
+			if failure == "field_acl_confirmed" {
+				// API positively reports a cancelled/unsuccessful deployment; unlike
+				// an empty status this permits the exact revision deployment retry.
+				deploymentStatus = "CANCEL"
+			}
 			w.WriteHeader(503)
 			reply(map[string]string{"code": password, "message": password})
 			return true
@@ -216,6 +229,9 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			}
 			reply(map[string]any{})
 		case "GET /k/v1/preview/app/deploy.json":
+			if deployed && fail("deploy_poll", false) {
+				return
+			}
 			a := []map[string]string{}
 			if deploymentStatus != "" {
 				a = append(a, map[string]string{"app": "42", "status": deploymentStatus})
@@ -280,6 +296,9 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			reply(map[string][]string{"ids": {"11"}, "revisions": {"1"}})
 		case "GET /k/v1/records.json":
 			q := r.URL.Query().Get("query")
+			if q == "$id in (11) limit 100" && fail("record_readback", false) {
+				return
+			}
 			if q != "$id in (11) limit 100" && q != "limit 2" {
 				t.Error("unexpected roster query")
 			}
@@ -447,6 +466,19 @@ resource "kintone_app" "fixture" {
 			defer mu.Unlock()
 			if spaceCreates != 1 || appCreates > 1 || deletes != 0 {
 				t.Fatal("unknown creation was restarted or deleted")
+			}
+			return
+		}
+		if failure == "field_acl" && after {
+			// The final ACL was accepted, but neither deployment status nor
+			// live identity establishes whether deployment was submitted.
+			// Never guess or re-submit a possibly unknown deployment.
+			run(1, "apply", "-auto-approve")
+			run(0, "destroy", "-auto-approve")
+			mu.Lock()
+			defer mu.Unlock()
+			if spaceCreates != 1 || appCreates != 1 || deploys != 0 || inserts != 0 || deletes != 1 || space != nil {
+				t.Error("uncertain deployment was retried or cleanup failed")
 			}
 			return
 		}
