@@ -10,7 +10,8 @@ variable "operator_login" { type = string }
 resource "kintone_space" "fixture" {
  template_id = var.template_id
  name = "Fixture space"
- delete_on_destroy = false # enable only after verifying the entire dedicated space is disposable
+ app_name = "Fixture app"
+ delete_on_destroy = true # only a dedicated, newly created disposable space
  members = [{
   entity_type = "USER"
   entity_code = var.operator_login
@@ -20,13 +21,8 @@ resource "kintone_space" "fixture" {
 }
 resource "kintone_app" "fixture" {
  name = "Fixture app"
- managed_space_json = jsonencode({
-  origin = kintone_space.fixture.origin
-  id = kintone_space.fixture.id
-  thread_id = kintone_space.fixture.default_thread_id
-  creator = kintone_space.fixture.creator
-  created_by_provider = kintone_space.fixture.created_by_provider
- })
+ description = "Synthetic"
+ managed_app_json = kintone_space.fixture.app_reference_json
  rights = [{
   entity_type = "USER"
   entity_code = var.operator_login

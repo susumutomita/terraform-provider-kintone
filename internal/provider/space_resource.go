@@ -2,7 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -11,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/susumutomita/terraform-provider-kintone/internal/kintone"
@@ -35,16 +39,21 @@ func (r *SpaceResource) Metadata(_ context.Context, req resource.MetadataRequest
 }
 
 type spaceModel struct {
-	ID         types.String `tfsdk:"id"`
-	TemplateID types.String `tfsdk:"template_id"`
-	Name       types.String `tfsdk:"name"`
-	Private    types.Bool   `tfsdk:"is_private"`
-	Members    types.Set    `tfsdk:"members"`
-	Delete     types.Bool   `tfsdk:"delete_on_destroy"`
-	Created    types.Bool   `tfsdk:"created_by_provider"`
-	Origin     types.String `tfsdk:"origin"`
-	Thread     types.String `tfsdk:"default_thread_id"`
-	Creator    types.String `tfsdk:"creator"`
+	ID                 types.String `tfsdk:"id"`
+	TemplateID         types.String `tfsdk:"template_id"`
+	Name               types.String `tfsdk:"name"`
+	Private            types.Bool   `tfsdk:"is_private"`
+	Members            types.Set    `tfsdk:"members"`
+	Delete             types.Bool   `tfsdk:"delete_on_destroy"`
+	Created            types.Bool   `tfsdk:"created_by_provider"`
+	Origin             types.String `tfsdk:"origin"`
+	Thread             types.String `tfsdk:"default_thread_id"`
+	Creator            types.String `tfsdk:"creator"`
+	AppName            types.String `tfsdk:"app_name"`
+	AppID              types.String `tfsdk:"app_id"`
+	AppStatus          types.String `tfsdk:"app_creation_status"`
+	AppRef             types.String `tfsdk:"app_reference_json"`
+	DeleteAcknowledged types.Bool   `tfsdk:"delete_acknowledged"`
 }
 
 type spaceMemberModel struct {
@@ -72,6 +81,11 @@ func (r *SpaceResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"created_by_provider": schema.BoolAttribute{Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}},
 			"template_id":         schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"name":                schema.StringAttribute{Required: true},
+			"app_name":            schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString(""), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Optional single preview app owned by this disposable space. Its creation is checkpointed separately from kintone_app configuration."},
+			"app_id":              computed(),
+			"app_creation_status": computed(),
+			"app_reference_json":  computed(),
+			"delete_acknowledged": schema.BoolAttribute{Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}},
 			"is_private":          b(true), "delete_on_destroy": b(false),
 			"members": schema.SetNestedAttribute{Required: true, NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 				"entity_type": schema.StringAttribute{Required: true}, "entity_code": schema.StringAttribute{Required: true}, "is_admin": schema.BoolAttribute{Required: true}, "include_subs": schema.BoolAttribute{Required: true},
@@ -141,6 +155,30 @@ func (m spaceModel) ref() kintone.ManagedSpace {
 	}
 }
 
+type ownedSpaceAPI interface {
+	CreateOwnedApp(context.Context, kintone.ManagedSpace, string) (string, string, error)
+	CaptureAppBaseline(context.Context, kintone.ManagedSpace, string, string) (kintone.OwnedApp, error)
+	BeginOwnedSpaceDelete(context.Context, kintone.ManagedSpace, string, bool) error
+	FinishOwnedSpaceDelete(context.Context, kintone.ManagedSpace, string) error
+}
+
+func normalizeSpaceAppDefaults(m *spaceModel) {
+	if m.AppName.IsNull() {
+		m.AppName = types.StringValue("")
+	}
+	if m.AppID.IsNull() {
+		m.AppID = types.StringValue("")
+	}
+	if m.AppStatus.IsNull() {
+		m.AppStatus = types.StringValue("")
+	}
+	if m.AppRef.IsNull() {
+		m.AppRef = types.StringValue("null")
+	}
+	if m.DeleteAcknowledged.IsNull() {
+		m.DeleteAcknowledged = types.BoolValue(false)
+	}
+}
 func (r *SpaceResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var m spaceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
@@ -152,14 +190,49 @@ func (r *SpaceResource) Create(ctx context.Context, req resource.CreateRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	m.AppID = types.StringValue("")
+	m.AppStatus = types.StringValue("")
+	m.AppRef = types.StringValue("null")
+	m.DeleteAcknowledged = types.BoolValue(false)
+	normalizeSpaceAppDefaults(&m)
+	if m.AppName.IsUnknown() {
+		resp.Diagnostics.AddError("Unknown app name", "Managed app name must be known.")
+		return
+	}
+	if m.AppName.ValueString() != "" {
+		if strings.TrimSpace(m.AppName.ValueString()) == "" || !utf8.ValidString(m.AppName.ValueString()) || utf8.RuneCountInString(m.AppName.ValueString()) > 64 {
+			resp.Diagnostics.AddError("Invalid app name", "A nonempty app name of at most 64 characters is required.")
+			return
+		}
+		if !m.Private.ValueBool() || !m.Delete.ValueBool() {
+			resp.Diagnostics.AddError("Dedicated managed space required", "Owned app creation requires a private, explicitly disposable space.")
+			return
+		}
+		if _, ok := r.client.(ownedSpaceAPI); !ok {
+			resp.Diagnostics.AddError("Managed app unsupported", "Client cannot create owned app.")
+			return
+		}
+	}
 	id, err := r.client.CreateSpace(ctx, m.TemplateID.ValueString(), settings)
 	if err != nil {
+		if m.AppName.ValueString() != "" {
+			m.ID = types.StringValue("creation-unconfirmed")
+			m.Origin = types.StringValue(r.client.Origin())
+			m.Creator = types.StringValue(r.client.ProvisioningUser())
+			m.Created = types.BoolValue(false)
+			m.Thread = types.StringValue("")
+			m.AppStatus = types.StringValue("space_creation_unconfirmed")
+			resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+		}
 		resp.Diagnostics.AddError("Space creation failed", err.Error())
 		return
 	}
 	m.ID, m.Origin = types.StringValue(id), types.StringValue(r.client.Origin())
 	m.Creator, m.Created = types.StringValue(r.client.ProvisioningUser()), types.BoolValue(true)
 	m.Thread = types.StringNull()
+	if m.AppName.ValueString() != "" {
+		m.AppStatus = types.StringValue("space_verification_pending")
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -176,13 +249,55 @@ func (r *SpaceResource) Create(ctx context.Context, req resource.CreateRequest, 
 	}
 	if kintone.PlanSpaceChanges(observed.Settings, settings) != (kintone.SpaceChanges{}) {
 		resp.Diagnostics.AddError("Space settings not confirmed", fmt.Sprintf("Space %s did not match the requested configuration; state was retained.", id))
+		return
 	}
+	if m.AppName.ValueString() == "" {
+		return
+	}
+	c := r.client.(ownedSpaceAPI)
+	m.AppStatus = types.StringValue("app_creation_submitting")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	app, rev, err := c.CreateOwnedApp(ctx, m.ref(), m.AppName.ValueString())
+	if app != "" {
+		m.AppID = types.StringValue(app)
+		m.AppStatus = types.StringValue("app_identity_unconfirmed")
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+	}
+	if err != nil || app == "" || rev == "" || resp.Diagnostics.HasError() {
+		resp.Diagnostics.AddError("Owned app creation not confirmed", fmt.Sprintf("Space %s, app %s: retained checkpoint. Inspect before any recreation; no automatic retry.", id, app))
+		return
+	}
+	ref, err := c.CaptureAppBaseline(ctx, m.ref(), app, rev)
+	if err != nil {
+		resp.Diagnostics.AddError("Owned app baseline not confirmed", fmt.Sprintf("Space %s, app %s: %s", id, app, err.Error()))
+		return
+	}
+	encoded, err := json.Marshal(ref)
+	if err != nil {
+		resp.Diagnostics.AddError("Owned app reference encoding failed", "Retained app ID.")
+		return
+	}
+	m.AppRef = types.StringValue(string(encoded))
+	m.AppStatus = types.StringValue("created")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
 func (r *SpaceResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var m spaceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	normalizeSpaceAppDefaults(&m)
+	if m.AppName.ValueString() != "" && m.AppStatus.ValueString() != "created" {
+		resp.Diagnostics.AddError("Owned app creation uncertain", fmt.Sprintf("Space %s, app %s: retained checkpoint %s. Inspect before retrying.", m.ID.ValueString(), m.AppID.ValueString(), m.AppStatus.ValueString()))
+		return
+	}
+	if m.DeleteAcknowledged.ValueBool() {
+		resp.Diagnostics.AddWarning("Space deletion verification pending", "Retaining identity for destroy retry.")
 		return
 	}
 	if !m.Created.ValueBool() || m.Origin.ValueString() != r.client.Origin() ||
@@ -212,6 +327,11 @@ func (r *SpaceResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	normalizeSpaceAppDefaults(&prior)
+	if prior.DeleteAcknowledged.ValueBool() || prior.AppName.ValueString() != "" && prior.AppStatus.ValueString() != "created" {
+		resp.Diagnostics.AddError("Space lifecycle not confirmed", "Inspect retained identifiers before updating.")
+		return
+	}
 	desired, ds := spaceSettings(ctx, m)
 	resp.Diagnostics.Append(ds...)
 	if resp.Diagnostics.HasError() {
@@ -222,6 +342,7 @@ func (r *SpaceResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	m.ID, m.Origin, m.Creator, m.Thread, m.Created = prior.ID, prior.Origin, prior.Creator, prior.Thread, prior.Created
+	m.AppID, m.AppStatus, m.AppRef, m.DeleteAcknowledged = prior.AppID, prior.AppStatus, prior.AppRef, prior.DeleteAcknowledged
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -229,6 +350,35 @@ func (r *SpaceResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 	var m spaceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	normalizeSpaceAppDefaults(&m)
+	if m.AppName.ValueString() != "" {
+		if m.AppStatus.ValueString() != "created" {
+			resp.Diagnostics.AddError("Owned app creation uncertain", fmt.Sprintf("Space %s, app %s: cannot automatically drop or replace uncertain identity.", m.ID.ValueString(), m.AppID.ValueString()))
+			return
+		}
+		c, ok := r.client.(ownedSpaceAPI)
+		if !ok {
+			resp.Diagnostics.AddError("Owned cleanup unsupported", "Retaining identity.")
+			return
+		}
+		if !m.DeleteAcknowledged.ValueBool() {
+			if err := c.BeginOwnedSpaceDelete(ctx, m.ref(), m.AppID.ValueString(), m.Delete.ValueBool()); err != nil {
+				resp.Diagnostics.AddError("Space deletion not confirmed", fmt.Sprintf("Space %s: %s", m.ID.ValueString(), err.Error()))
+				return
+			}
+			m.DeleteAcknowledged = types.BoolValue(true)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
+		if err := c.FinishOwnedSpaceDelete(ctx, m.ref(), m.AppID.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Space or app absence not confirmed", fmt.Sprintf("Space %s, app %s: %s", m.ID.ValueString(), m.AppID.ValueString(), err.Error()))
+			return
+		}
+		resp.State.RemoveResource(ctx)
 		return
 	}
 	if err := r.client.DeleteManagedSpace(ctx, m.ref(), m.Delete.ValueBool()); err != nil {

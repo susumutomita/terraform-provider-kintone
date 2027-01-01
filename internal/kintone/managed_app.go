@@ -70,6 +70,9 @@ type ManagedProgress struct {
 	RecordIDs []string
 	Stage     string
 }
+
+var ErrOwnedAppNotVisible = errors.New("recorded app is not visible; absence is not established")
+
 type ManagedObservation struct {
 	Name, Description string
 	Rights            json.RawMessage
@@ -120,93 +123,91 @@ func validateFieldRights(rights []FieldRight, known map[string]FormField) error 
 	return nil
 }
 
-// PlanManagedAppCreation validates before the first request and returns the
-// deterministic order. All ACL PUTs target preview, and the intentional pending
-// ACL is only written after the single successful deployment and record insert.
-func PlanManagedAppCreation(s ManagedAppSpec) ([]string, error) {
+// ValidateManagedAppSpec validates the complete desired configuration before any write.
+func ValidateManagedAppSpec(s ManagedAppSpec) error {
 	if !validFixtureText(s.Name) || utf8.RuneCountInString(s.Name) > 64 || !utf8.ValidString(s.Description) || utf8.RuneCountInString(s.Description) > 10000 {
-		return nil, errors.New("invalid app name or description")
+		return errors.New("invalid app name or description")
 	}
 	if err := validateRights(s.Rights); err != nil {
-		return nil, err
+		return err
 	}
 	if err := validateManagedAdministrator(s); err != nil {
-		return nil, err
+		return err
 	}
 	known := map[string]FormField{}
 	for _, f := range s.Fields {
 		if !validFixtureText(f.Code) || !validFixtureText(f.Label) || strings.HasPrefix(f.Code, "$") {
-			return nil, errors.New("invalid field code or label")
+			return errors.New("invalid field code or label")
 		}
 		if _, ok := known[f.Code]; ok {
-			return nil, errors.New("duplicate field code")
+			return errors.New("duplicate field code")
 		}
 		switch f.Type {
 		case "SINGLE_LINE_TEXT":
 			if len(f.Options) != 0 {
-				return nil, errors.New("text fields cannot have options")
+				return errors.New("text fields cannot have options")
 			}
 		case "DROP_DOWN", "RADIO_BUTTON", "CHECK_BOX", "MULTI_SELECT":
 			if f.Unique || len(f.Options) == 0 {
-				return nil, errors.New("choice fields require options and cannot be unique")
+				return errors.New("choice fields require options and cannot be unique")
 			}
 			seen := map[string]bool{}
 			for _, o := range f.Options {
 				if !validFixtureText(o) || seen[o] {
-					return nil, errors.New("invalid or duplicate field option")
+					return errors.New("invalid or duplicate field option")
 				}
 				seen[o] = true
 			}
 		default:
-			return nil, errors.New("unsupported managed field type")
+			return errors.New("unsupported managed field type")
 		}
 		known[f.Code] = f
 	}
 	if err := validateRecordRights(s.RecordRights); err != nil {
-		return nil, err
+		return err
 	}
 	if err := validateFieldRights(s.FieldRights, known); err != nil {
-		return nil, err
+		return err
 	}
 	if len(s.Records) > 100 {
-		return nil, errors.New("at most 100 initial records")
+		return errors.New("at most 100 initial records")
 	}
 	unique := map[string]map[string]bool{}
 	for _, r := range s.Records {
 		if len(r) == 0 {
-			return nil, errors.New("empty initial record")
+			return errors.New("empty initial record")
 		}
 		for code, v := range r {
 			f, ok := known[code]
 			if !ok {
-				return nil, errors.New("record references undeclared field")
+				return errors.New("record references undeclared field")
 			}
 			if f.Type == "CHECK_BOX" || f.Type == "MULTI_SELECT" {
 				var a []string
 				if json.Unmarshal(v.Value, &a) != nil || a == nil || f.Required && len(a) == 0 {
-					return nil, errors.New("choice field requires array of allowed strings")
+					return errors.New("choice field requires array of allowed strings")
 				}
 				seen := map[string]bool{}
 				for _, o := range a {
 					if !slices.Contains(f.Options, o) || seen[o] {
-						return nil, errors.New("invalid or duplicate record choice")
+						return errors.New("invalid or duplicate record choice")
 					}
 					seen[o] = true
 				}
 			} else {
 				var val string
 				if len(v.Value) == 0 || v.Value[0] != '"' || json.Unmarshal(v.Value, &val) != nil || !utf8.ValidString(val) || f.Required && val == "" {
-					return nil, errors.New("record field requires valid string")
+					return errors.New("record field requires valid string")
 				}
 				if f.Type != "SINGLE_LINE_TEXT" && !slices.Contains(f.Options, val) {
-					return nil, errors.New("record choice does not exist")
+					return errors.New("record choice does not exist")
 				}
 				if f.Unique {
 					if unique[code] == nil {
 						unique[code] = map[string]bool{}
 					}
 					if unique[code][val] {
-						return nil, errors.New("duplicate unique record value")
+						return errors.New("duplicate unique record value")
 					}
 					unique[code][val] = true
 				}
@@ -214,7 +215,7 @@ func PlanManagedAppCreation(s ManagedAppSpec) ([]string, error) {
 		}
 		for code, f := range known {
 			if _, ok := r[code]; f.Required && !ok {
-				return nil, errors.New("record omits required field")
+				return errors.New("record omits required field")
 			}
 		}
 	}
@@ -228,44 +229,33 @@ func PlanManagedAppCreation(s ManagedAppSpec) ([]string, error) {
 		current, _ := json.Marshal(deployed)
 		pending, err := NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if bytes.Equal(current, pending) {
-			return nil, errors.New("pending ACL must differ from deployed ACL")
+			return errors.New("pending ACL must differ from deployed ACL")
 		}
 		switch s.Pending.Kind {
 		case "record":
 			var p []RecordRight
 			if strictRights(s.Pending.Rights, &p) != nil {
-				return nil, errors.New("invalid pending record rights")
+				return errors.New("invalid pending record rights")
 			}
 			if err := validateRecordRights(p); err != nil {
-				return nil, err
+				return err
 			}
 		case "field":
 			var p []FieldRight
 			if strictRights(s.Pending.Rights, &p) != nil {
-				return nil, errors.New("invalid pending field rights")
+				return errors.New("invalid pending field rights")
 			}
 			if err := validateFieldRights(p, known); err != nil {
-				return nil, err
+				return err
 			}
 		default:
-			return nil, errors.New("pending ACL kind must be record or field")
+			return errors.New("pending ACL kind must be record or field")
 		}
 	}
-	order := []string{"app_created"}
-	if len(s.Fields) > 0 {
-		order = append(order, "fields_added")
-	}
-	order = append(order, "settings_saved", "app_acl_saved", "record_acl_saved", "field_acl_saved", "deployment_submitting", "deployed")
-	if len(s.Records) > 0 {
-		order = append(order, "records_submitting", "records_created", "records_verified")
-	}
-	if s.Pending != nil {
-		order = append(order, "pending_acl_saved")
-	}
-	return append(order, "complete"), nil
+	return nil
 }
 
 func strictRights(raw json.RawMessage, v any) error {
@@ -422,6 +412,9 @@ func NormalizeManagedACL(kind string, raw json.RawMessage) (json.RawMessage, err
 func (c *Client) ReadManagedApp(ctx context.Context, id string, s ManagedSpace, pendingKind string) (ManagedObservation, error) {
 	var o ManagedObservation
 	if err := c.VerifyManagedApp(ctx, id, s); err != nil {
+		if structuredNotVisible(err) {
+			return o, ErrOwnedAppNotVisible
+		}
 		return o, err
 	}
 	var err error
@@ -458,111 +451,6 @@ func (c *Client) ReadManagedApp(ctx context.Context, id string, s ManagedSpace, 
 	return o, nil
 }
 
-// InitManagedApp only creates new apps in a verified managed space. Checkpoints
-// preserve returned IDs through ordinary errors; unknown remote outcomes never
-// cause an automatic repeat of a create or record submission.
-func (c *Client) InitManagedApp(ctx context.Context, s ManagedAppSpec, checkpoint func(ManagedProgress) error) error {
-	order, err := PlanManagedAppCreation(s)
-	if err != nil {
-		return err
-	}
-	if checkpoint == nil {
-		return errors.New("checkpoint required")
-	}
-	p := ManagedProgress{RecordIDs: []string{}}
-	save := func(stage string) error {
-		p.Stage = stage
-		copy := p
-		copy.RecordIDs = append([]string{}, p.RecordIDs...)
-		return checkpoint(copy)
-	}
-	p.AppID, p.Revision, err = c.createAppInSpace(ctx, s)
-	if err != nil {
-		return err
-	}
-	if err = save(order[0]); err != nil {
-		return err
-	}
-	if !revisionPattern.MatchString(p.Revision) {
-		return errors.New("app ID saved but revision missing")
-	}
-	update := func(stage, method, path, key string, val any) error {
-		p.Revision, err = c.writeRevision(ctx, method, path, p.AppID, p.Revision, key, val)
-		if err != nil {
-			return err
-		}
-		return save(stage)
-	}
-	for _, stage := range order[1:] {
-		switch stage {
-		case "fields_added":
-			err = update(stage, "POST", "/k/v1/preview/app/form/fields.json", "properties", fieldProperties(s.Fields))
-		case "settings_saved":
-			p.Revision, err = c.writeManagedSettings(ctx, p.AppID, p.Revision, s)
-			if err == nil {
-				err = save(stage)
-			}
-		case "app_acl_saved":
-			err = update(stage, "PUT", "/k/v1/preview/app/acl.json", "rights", s.Rights)
-		case "record_acl_saved":
-			err = update(stage, "PUT", "/k/v1/preview/record/acl.json", "rights", s.RecordRights)
-		case "field_acl_saved":
-			err = update(stage, "PUT", "/k/v1/preview/field/acl.json", "rights", s.FieldRights)
-		case "deployment_submitting":
-			err = save(stage)
-			if err == nil {
-				err = c.deployAtRevision(ctx, p.AppID, p.Revision)
-			}
-		case "deployed":
-			err = save(stage)
-			if err == nil {
-				err = c.VerifyManagedApp(ctx, p.AppID, s.Space)
-			}
-		case "records_submitting":
-			err = save(stage)
-			if err == nil {
-				p.RecordIDs, err = c.addManagedRecords(ctx, p.AppID, s.Records)
-			}
-		case "records_created":
-			err = save(stage)
-		case "records_verified":
-			err = c.verifyManagedRecords(ctx, p.AppID, p.RecordIDs, s)
-			if err == nil {
-				err = save(stage)
-			}
-		case "pending_acl_saved":
-			// Do not touch any existing unrelated preview changes. The intentional
-			// pending ACL is saved after deployment and remains unpublished.
-			var live, preview appSettings
-			live, err = c.settings(ctx, p.AppID, false)
-			if err == nil {
-				preview, err = c.settings(ctx, p.AppID, true)
-			}
-			if err == nil && live.Revision != preview.Revision {
-				err = errors.New("unexpected unpublished settings before pending ACL")
-			}
-			if err == nil {
-				p.Revision = string(preview.Revision)
-				var normalized json.RawMessage
-				normalized, err = NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)
-				if err == nil {
-					err = update(stage, "PUT", "/k/v1/preview/"+s.Pending.Kind+"/acl.json", "rights", normalized)
-				}
-			}
-		case "complete":
-			// Readback below must succeed before a complete checkpoint is written.
-		default:
-			return errors.New("unknown creation stage")
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if err := c.verifyManagedDefinition(ctx, p.AppID, s, true); err != nil {
-		return err
-	}
-	return save("complete")
-}
 func (c *Client) verifyManagedDefinition(ctx context.Context, id string, s ManagedAppSpec, pending bool) error {
 	o, err := c.ReadManagedApp(ctx, id, s.Space, func() string {
 		if pending && s.Pending != nil {

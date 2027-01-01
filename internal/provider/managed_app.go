@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/susumutomita/terraform-provider-kintone/internal/kintone"
 )
 
 type managedAppAPI interface {
-	InitManagedApp(context.Context, kintone.ManagedAppSpec, func(kintone.ManagedProgress) error) error
+	EnsureOwnedApp(context.Context, kintone.OwnedApp, kintone.ManagedAppSpec, func(kintone.ManagedProgress) error) error
 	ReadManagedApp(context.Context, string, kintone.ManagedSpace, string) (kintone.ManagedObservation, error)
 }
 
@@ -29,7 +28,7 @@ func enabledManaged(m appModel) bool {
 	return m.ManagedSpace.IsUnknown() || jsonValue(m.ManagedSpace, "null") != "null"
 }
 func hasManagedConfig(m appModel) bool {
-	return m.AllowCheckpointResume.ValueBool() || jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
+	return jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
 }
 func decodeManaged(v types.String, fallback string, out any) error {
 	if v.IsUnknown() {
@@ -42,21 +41,19 @@ func decodeManaged(v types.String, fallback string, out any) error {
 	}
 	return nil
 }
+func managedReference(m appModel) (kintone.OwnedApp, error) {
+	var ref kintone.OwnedApp
+	if err := decodeManaged(m.ManagedSpace, "null", &ref); err != nil {
+		return ref, err
+	}
+	if !ref.Space.Created || ref.Space.Origin == "" || ref.Space.Identity.ID == "" || ref.Space.Identity.ThreadID == "" || ref.Space.Identity.Creator == "" || ref.AppID == "" || ref.Baseline.Revision == "" {
+		return ref, errors.New("reference kintone_space.app_reference_json")
+	}
+	return ref, nil
+}
 func managedSpace(m appModel) (kintone.ManagedSpace, error) {
-	var in struct {
-		Origin   string `json:"origin"`
-		ID       string `json:"id"`
-		ThreadID string `json:"thread_id"`
-		Creator  string `json:"creator"`
-		Created  bool   `json:"created_by_provider"`
-	}
-	if err := decodeManaged(m.ManagedSpace, "null", &in); err != nil {
-		return kintone.ManagedSpace{}, err
-	}
-	if !in.Created || in.Origin == "" || in.ID == "" || in.ThreadID == "" || in.Creator == "" {
-		return kintone.ManagedSpace{}, errors.New("reference a created kintone_space identity")
-	}
-	return kintone.ManagedSpace{Origin: in.Origin, Created: in.Created, Identity: kintone.SpaceIdentity{ID: in.ID, ThreadID: in.ThreadID, Creator: in.Creator}}, nil
+	ref, err := managedReference(m)
+	return ref.Space, err
 }
 func pendingKind(m appModel) (string, error) {
 	var p *kintone.PendingACL
@@ -89,7 +86,7 @@ func managedSpec(m appModel, rights json.RawMessage) (kintone.ManagedAppSpec, er
 			return s, err
 		}
 	}
-	_, err = kintone.PlanManagedAppCreation(s)
+	err = kintone.ValidateManagedAppSpec(s)
 	return s, err
 }
 func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json.RawMessage, resp *resource.CreateResponse) {
@@ -103,7 +100,22 @@ func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json
 		resp.Diagnostics.AddError("Invalid managed app configuration", err.Error())
 		return
 	}
-	err = c.InitManagedApp(ctx, s, func(p kintone.ManagedProgress) error {
+	ref, err := managedReference(m)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid owned app reference", err.Error())
+		return
+	}
+	// State retains the parent-owned app ID even if configuration fails before
+	// its first API read. Recreating this resource cannot recreate that app.
+	m.ID = types.StringValue(ref.AppID)
+	m.InitialStage = types.StringValue("identity_recorded")
+	m.ManagedRevision = types.StringValue(ref.Baseline.Revision)
+	m.InitialRecordIDs = types.StringValue("[]")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	err = c.EnsureOwnedApp(ctx, ref, s, func(p kintone.ManagedProgress) error {
 		m.ID = types.StringValue(p.AppID)
 		m.ManagedRevision = types.StringValue(p.Revision)
 		m.InitialStage = types.StringValue(p.Stage)
@@ -117,13 +129,10 @@ func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json
 		return nil
 	})
 	if err != nil {
-		resp.Diagnostics.AddError("Managed app initialization incomplete", fmt.Sprintf("App %s at checkpoint %s: inspect or remove the verified containing space before retrying. %s", m.ID.ValueString(), m.InitialStage.ValueString(), err.Error()))
+		resp.Diagnostics.AddError("Managed app initialization incomplete", fmt.Sprintf("App %s at checkpoint %s: retry uses the recorded space-owned identity, without creating another app. %s", m.ID.ValueString(), m.InitialStage.ValueString(), err.Error()))
 	}
 }
 func normalizeManagedDefaults(m *appModel) {
-	if m.AllowCheckpointResume.IsNull() {
-		m.AllowCheckpointResume = types.BoolValue(false)
-	}
 	for _, f := range []struct {
 		v        *types.String
 		fallback string
@@ -169,65 +178,4 @@ func refreshACL(kind string, old types.String, value any) types.String {
 		return old
 	}
 	return refreshJSON(old, value)
-}
-
-// A non-tainted incomplete instance may request the explicitly opted-in narrow
-// resume. Terraform Core does not pass tainted prior state to planning, so
-// this cannot override Terraform's mandatory replacement after Create errors.
-func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
-		return
-	}
-	var prior, plan appModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() || !enabledManaged(prior) || prior.InitialStage.ValueString() == "complete" {
-		return
-	}
-	if !plan.AllowCheckpointResume.ValueBool() || !kintone.ManagedResumeStages(prior.InitialStage.ValueString()) {
-		resp.Diagnostics.AddError("Checkpoint recovery not eligible", "Inspect the recorded app and stage. No automatic recreation or unverified resume.")
-		return
-	}
-	for _, name := range []string{"initial_stage", "managed_revision", "initial_record_ids_json"} {
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(name), types.StringUnknown())...)
-	}
-}
-func (r *AppResource) resumeManaged(ctx context.Context, m, prior appModel, rights json.RawMessage, resp *resource.UpdateResponse) {
-	if !m.AllowCheckpointResume.ValueBool() || !kintone.ManagedResumeStages(prior.InitialStage.ValueString()) {
-		resp.Diagnostics.AddError("Managed recovery not approved or eligible", "Inspect the recorded checkpoint; no remote changes performed.")
-		return
-	}
-	c, ok := r.client.(interface {
-		ResumeManagedApp(context.Context, kintone.ManagedAppSpec, kintone.ManagedProgress, func(kintone.ManagedProgress) error) error
-	})
-	if !ok {
-		resp.Diagnostics.AddError("Managed recovery unavailable", "Provider client does not support recovery.")
-		return
-	}
-	s, err := managedSpec(m, rights)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid managed configuration", err.Error())
-		return
-	}
-	p := kintone.ManagedProgress{AppID: prior.ID.ValueString(), Revision: prior.ManagedRevision.ValueString(), Stage: prior.InitialStage.ValueString()}
-	if json.Unmarshal([]byte(prior.InitialRecordIDs.ValueString()), &p.RecordIDs) != nil {
-		resp.Diagnostics.AddError("Invalid record checkpoint", "Inspect state before retrying.")
-		return
-	}
-	err = c.ResumeManagedApp(ctx, s, p, func(p kintone.ManagedProgress) error {
-		m.ID = types.StringValue(p.AppID)
-		m.ManagedRevision = types.StringValue(p.Revision)
-		m.InitialStage = types.StringValue(p.Stage)
-		b, _ := json.Marshal(p.RecordIDs)
-		m.InitialRecordIDs = types.StringValue(string(b))
-		ds := resp.State.Set(ctx, &m)
-		resp.Diagnostics.Append(ds...)
-		if ds.HasError() {
-			return errors.New("cannot checkpoint recovery")
-		}
-		return nil
-	})
-	if err != nil {
-		resp.Diagnostics.AddError("Managed recovery incomplete", fmt.Sprintf("App %s: %s", prior.ID.ValueString(), err.Error()))
-	}
 }

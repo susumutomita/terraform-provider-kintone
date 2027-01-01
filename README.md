@@ -117,49 +117,68 @@ Phase 1 has local TLS mock and resource-state tests. Real kintone and complete a
 
 ## Managed app in a private space (phase 2)
 
-The optional `managed_space_json` attribute of `kintone_app` opts in to the
-new app initialization mode. Reference the identity of a space created by the
-same Terraform configuration. The provider verifies tenant origin, space ID,
-original thread, creator, privacy, and the provisioning user's administrative
-membership before creation; the live app's placement and creator are checked
-after deployment. See [examples/managed-app/main.tf](examples/managed-app/main.tf).
-The legacy standalone app and its default preview protection are unchanged.
+The approved lifecycle separates app identity creation from initialization.
+Use `kintone_space.app_name` for the optional **one** app in a newly created,
+private, explicitly disposable space (`delete_on_destroy = true`).
+The space resource owns the app's creation and deletion boundary; it preserves
+the acknowledged app ID and initial preview metadata/revision in
+`app_reference_json`. Reference that computed value from the existing
+`kintone_app.managed_app_json`, which now initializes/configures that app
+without creating another app. This explicitly differs from the original
+single-resource plan in Issue #5; Terraform Core can taint a failed Create
+and replace the configuration resource without discarding the space-owned
+app identity. See [examples/managed-app/main.tf](examples/managed-app/main.tf).
+The earlier draft-only managed_space_json and allow_checkpoint_resume
+attributes are replaced; they were never released. The default standalone
+app and ordinary space mode are unchanged.
 
-- `managed_fields_json`: ordered input array of objects with `type`, `code`,
+- `managed_fields_json`: ordered array of objects with `type`, `code`,
   `label`, optional `required`, `unique` (text only), and `options` (ordered
-  choice labels). Supported: SINGLE_LINE_TEXT, DROP_DOWN, RADIO_BUTTON,
-  CHECK_BOX, MULTI_SELECT. RADIO_BUTTON defaults to the first configured option.
-- `rights`: complete ordered deployed app ACL, as before. Its first entry must preserve the provisioning creator’s management access (and record read/add permission when initial records are requested).
-- `record_rights_json`: ordered record permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-record-permissions/), including `filterCond`.
-- `field_rights_json`: ordered field permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-field-permissions/).
-- `managed_records_json`: synthetic records only; each field is an object with
-  `value` (string, or array of strings for checkbox/multi-select).
+  choice labels). SINGLE_LINE_TEXT, DROP_DOWN, RADIO_BUTTON, CHECK_BOX and
+  MULTI_SELECT. Radio defaults to the first configured choice.
+- `rights`: complete ordered deployed app ACL. First entry must preserve the
+  provisioning creator’s management access and initial record read/add rights.
+- `record_rights_json`: ordered [record ACL](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-record-permissions/) including filterCond.
+- `field_rights_json`: ordered [field ACL](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-field-permissions/).
+- `managed_records_json`: synthetic records only, each field object has a
+  `value` string or string array for checkbox/multi-select. A configured
+  unique text key on every record is required for retry without duplicates.
 - `pending_acl_json`: null or object with `kind` ("record" or "field") and
-  `rights` (same array shape as above). This is saved **after** the single
-  deployment and record readback; it must differ from the deployed ACL.
-  It remains in preview, never published automatically.
+  `rights`. It is saved last and never automatically deployed.
 
-Inputs are validated before creation. Each revision-changing call uses the
-previous returned revision. A live app, fields, all three deployed ACL types,
-records, and intentional pending ACL are read back. Existing state and IDs are
-checkpointed after each acknowledged stage; on errors the provider stops rather
-than blindly creating another app or inserting the roster twice. Unknown
-outcomes and [Terraform's tainted-create semantics](https://developer.hashicorp.com/terraform/plugin/framework/resources/create) mean automatic recovery
-after a failed creation is **not yet supported**. Inspect the preserved ID,
-revision, stage and record IDs before retrying. Managed-app drift restoration
-and parent-space cascade cleanup are the next phase; this phase does not
-enable independent app deletion or relax the existing retain-on-destroy guard. Managed mode currently refuses even a forget/replacement, including when retain_on_destroy was set; that prevents a tainted instance from silently creating a second app. Parent-space cleanup is phase 3.
-For a **positively inspected post-deployment checkpoint only**, the explicit
-`allow_checkpoint_resume = true` opt-in permits recovery after a maintainer
-has confirmed the recorded Terraform instance and resolved its taint.
-Do not untaint an unverified instance. An uncertain record submission is
-recoverable only when a declared unique text field identifies every expected
-record and the entire configured roster can be positively read back.
-The provider never inserts records or deploys settings during recovery. A
-missing record, changed revision, unexpected pending edit, wrong identity,
-or pre-deployment checkpoint is refused. Automatic next-apply recovery from
-failed Create remains unresolved; Terraform Core plans replacement from a
-null prior value for tainted instances, and the public app delete API has not
-been established. A single apply after a failed creation cannot be guaranteed
-without changing the lifecycle design. JavaScript is not supported in this phase. No real tenant has been tested;
-the ordinary CI uses a local TLS fake and actual Terraform executable.
+Normal setup is one Terraform apply. A failed configuration retains the
+separate space-owned app identity. The next apply retries configuration on
+that identity, not app creation. The provider recognizes the exact known
+prefix of initial settings/fields/ACLs using readback and revision, avoids
+repeating completed writes and recognizes an already deployed app. A
+positively matched roster is reused; an empty returned roster may submit the
+initial atomic insert, and a unique field prevents duplicate keys. Partial
+or nonmatching data is refused. The provider refuses unfamiliar preview
+settings/revisions, not knowingly publishing unrelated edits.
+
+One destroy drops the configuration state (no remote app deletion), then the
+owning space deletes its created private space and confirms both known app
+and space disappear. If deletion was acknowledged but confirmation fails,
+that acknowledgement and the IDs stay in state for another destroy. A
+positively observed unrelated app vetoes deletion. An empty visible app list
+does not prove absence of unpublished or hidden apps: the dedicated template
+and space must contain no unrelated/imported apps. Never use the managed mode
+for a shared or previously imported space.
+
+**Conservative stop cases.** A lost or invalid response from space or app
+creation (or failure to establish an initial preview baseline) remains an
+uncertain identity in the parent state. Terraform does not automatically
+drop or replace it, including on destroy. Ask the maintainer to inspect the
+recorded space/app IDs, exact origin and creation history; only after
+independent confirmation and cleanup should the maintainer reconcile the
+state and start a new disposable space. Do not blindly remove state, import
+an existing app, or retry an uncertain create. A revision sequence that
+does not match one revision per recognized write, unknown pending edits,
+or a fully configured preview with no positively identified deployment
+status also stops. Verify response/visibility semantics against real
+kintone before enabling this on a rehearsal tenant. A failed parent delete
+without acknowledgement and an ambiguous 404 likewise require inspection.
+
+JavaScript and post-play drift restoration are later steps. Mock tests and
+ordinary real Terraform CLI acceptance test the local contract only; the
+actual tenant is not used by this implementation.
