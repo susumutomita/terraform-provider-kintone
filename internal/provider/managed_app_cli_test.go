@@ -31,6 +31,8 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		{name: "restore_pending_only"},
 		{name: "restore_unrelated_preview_refused"},
 		{name: "restore_moved_app_refused"},
+		{name: "restore_app_deleted_first"},
+		{name: "restore_parent_unverified"},
 		{name: "restore_deploy_processing"},
 		{name: "restore_deploy_unknown"},
 		{name: "restore_enable_after_play"},
@@ -81,7 +83,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	restore := strings.Contains(t.Name(), "/restore_")
 	var recordIDs, recordRevisions []string
 	var updates, recordDeletes, writes int
-	var unrelatedPending, movedApp bool
+	var unrelatedPending, movedApp, parentUnverified bool
 	var restoreDeployPolls int
 	preview, live := map[string]json.RawMessage{"app": json.RawMessage(`[]`), "record": json.RawMessage(`[]`), "field": json.RawMessage(`[]`)}, map[string]json.RawMessage{}
 	deploymentStatus := ""
@@ -175,6 +177,9 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				attached = append(attached, map[string]string{"appId": "99"})
 			}
 			space["attachedApps"] = attached
+			if parentUnverified {
+				space["creator"] = map[string]string{"code": "other"}
+			}
 			reply(space)
 		case "GET /k/v1/space/members.json":
 			if space == nil {
@@ -641,6 +646,10 @@ resource "kintone_app" "fixture" {
 			revision++
 		} else if strings.HasSuffix(t.Name(), "restore_moved_app_refused") {
 			movedApp = true
+		} else if strings.HasSuffix(t.Name(), "restore_parent_unverified") {
+			parentUnverified = true
+		} else if strings.HasSuffix(t.Name(), "restore_app_deleted_first") {
+			appExists, deployed = false, false
 		} else {
 			unrelatedPending = true
 			revision++
@@ -649,7 +658,7 @@ resource "kintone_app" "fixture" {
 		if enableRestore {
 			put("main.tf", []byte(config))
 		}
-		if strings.HasSuffix(t.Name(), "restore_moved_app_refused") {
+		if strings.HasSuffix(t.Name(), "restore_moved_app_refused") || strings.HasSuffix(t.Name(), "restore_parent_unverified") {
 			run(1, "plan", "-detailed-exitcode")
 			run(1, "apply", "-auto-approve")
 			run(1, "destroy", "-auto-approve")
@@ -660,8 +669,8 @@ resource "kintone_app" "fixture" {
 			}
 			return
 		}
-		if strings.HasSuffix(t.Name(), "restore_unrelated_preview_refused") {
-			run(1, "plan", "-detailed-exitcode")
+		if strings.HasSuffix(t.Name(), "restore_unrelated_preview_refused") || strings.HasSuffix(t.Name(), "restore_app_deleted_first") {
+			run(2, "plan", "-detailed-exitcode")
 			run(1, "apply", "-auto-approve")
 			mu.Lock()
 			if writes != beforeWrites {

@@ -302,6 +302,7 @@ func (c *Client) readOwnedRoster(ctx context.Context, id string, s ManagedAppSpe
 
 type OwnedDrift struct {
 	OwnershipVerified bool
+	ParentVerified    bool
 	Definition        RestorePlan
 	Roster            RosterPlan
 }
@@ -324,6 +325,10 @@ func (c *Client) ObserveOwnedDrift(ctx context.Context, ref OwnedApp, s ManagedA
 	if ref.Space != s.Space || validID(ref.AppID) != nil {
 		return d, errors.New("invalid owned app reference")
 	}
+	if err := c.VerifyManagedSpace(ctx, ref.Space); err != nil {
+		return d, err
+	}
+	d.ParentVerified = true
 	if err := c.VerifyManagedApp(ctx, ref.AppID, ref.Space); err != nil {
 		if structuredNotVisible(err) {
 			return d, ErrOwnedAppNotVisible

@@ -51,13 +51,13 @@ func (r *AppResource) readRestoreDrift(ctx context.Context, m appModel, resp *re
 		return
 	}
 	if err != nil {
-		if !drift.OwnershipVerified {
+		if !drift.OwnershipVerified && !(drift.ParentVerified && errors.Is(err, kintone.ErrOwnedAppNotVisible)) {
 			resp.Diagnostics.AddError("Owned app identity not confirmed", fmt.Sprintf("App %s: %s; restoration and destruction blocked until ownership is established.", ref.AppID, err.Error()))
 			return
 		}
 		// Preserve the parent-owned identity so destroy can still reach its
 		// independent ownership checks. Normal apply remains blocked by
-		// ModifyPlan, rather than returning a misleading no-op success.
+		// Update before any remote write, rather than returning a no-op success.
 		m.ManagedDrift = types.StringValue(`["restoration_blocked"]`)
 		resp.Diagnostics.AddWarning("Cannot establish safe restoration", fmt.Sprintf("App %s: %s; no restoration writes are permitted.", ref.AppID, err.Error()))
 		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
@@ -84,10 +84,6 @@ func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	if resp.Diagnostics.HasError() || !enabledManaged(m) || !m.RestoreAfterPlay.ValueBool() || m.ManagedSpace.IsUnknown() {
 		return
 	}
-	if prior.ManagedDrift.ValueString() == `["restoration_blocked"]` {
-		resp.Diagnostics.AddError("Cannot establish safe restoration", "Inspect the owned app's preview, identity and effective privileges. No restoration writes are permitted; destroying a positively verified dedicated space remains possible.")
-		return
-	}
 	if !m.ManagedSpace.Equal(prior.ManagedSpace) {
 		return
 	} // parent replacement retains own lifecycle
@@ -104,6 +100,10 @@ func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	}
 }
 func (r *AppResource) restoreManaged(ctx context.Context, m, prior appModel, rights json.RawMessage, resp *resource.UpdateResponse) {
+	if prior.ManagedDrift.ValueString() == `["restoration_blocked"]` {
+		resp.Diagnostics.AddError("Cannot establish safe restoration", "Inspect the owned app preview, identity and effective privileges. No restoration writes are permitted.")
+		return
+	}
 	c, ok := r.client.(restoreAPI)
 	if !ok {
 		resp.Diagnostics.AddError("Restoration unsupported", "Provider client does not support owned restoration.")

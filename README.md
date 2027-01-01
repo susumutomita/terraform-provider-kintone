@@ -214,7 +214,17 @@ visibility-scoped; it does not prove there are no records hidden from the
 provisioning principal. Confirm effective live privileges before resetting in
 a real rehearsal tenant; never use this mode for shared apps or customer data.
 
-A failed restoration retains the owned identity. Retry only after checking
+A blocked restoration reports a warning and a drift difference in plan;
+apply refuses before any restorative write. This is not a successful reset.
+A previously known app that is now not visible is not recreated. If its
+dedicated parent is still positively verified, destroy may proceed only
+through the normal parent-owned cascade and inventory checks; a moved app
+or unverified parent stops. A 404 alone does not prove absence.
+
+A failed restoration retains the owned identity. An uncertain submitted
+deployment is checked against its recorded revision: wait if PROCESSING,
+accept SUCCESS only on matching live readback, retry only after FAIL/CANCEL
+with the exact unchanged target; unknown status stops. Retry only after checking
 the recorded stage and observed revisions; an unexplained revision or
 unconfirmed deployment may require a maintainer to inspect the exact preview
 and deployment status as above. It does not automatically redeploy unknown
