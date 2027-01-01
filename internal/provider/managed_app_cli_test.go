@@ -21,6 +21,10 @@ import (
 // Real Terraform executable + disposable TLS mock. No tenant arguments are
 // accepted; the client always targets this local synthetic endpoint.
 func TestTerraformManagedAppCLI(t *testing.T) {
+	t.Run("success", func(t *testing.T) { testTerraformManagedAppCLI(t, false) })
+	t.Run("failed_create_ambiguous_record_submission", func(t *testing.T) { testTerraformManagedAppCLI(t, true) })
+}
+func testTerraformManagedAppCLI(t *testing.T, failRecords bool) {
 	terraform, provider := os.Getenv("KINTONE_TEST_TERRAFORM"), os.Getenv("KINTONE_TEST_PROVIDER")
 	if terraform == "" || provider == "" {
 		t.Skip("local executables not supplied")
@@ -116,9 +120,16 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 			if json.Unmarshal(body["records"], &records) != nil || len(records) != 1 {
 				t.Error("invalid record request")
 			}
+			if failRecords {
+				// Simulate an accepted insertion followed by an unsuccessful response.
+				// No second request may be made when the outcome is unknown.
+				w.WriteHeader(503)
+				reply(map[string]string{"code": password, "message": password})
+				return
+			}
 			reply(map[string][]string{"ids": {"11"}, "revisions": {"1"}})
 		case "GET /k/v1/records.json":
-			if r.URL.Query().Get("query") != "$id in (11) limit 100" || len(records) != 1 {
+			if (r.URL.Query().Get("query") != "$id in (11) limit 100" && r.URL.Query().Get("query") != "limit 2") || len(records) != 1 {
 				t.Error("invalid record readback request")
 				w.WriteHeader(400)
 				return
@@ -142,7 +153,7 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 	}
 	put("cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
 	put("terraform.rc", []byte(fmt.Sprintf("provider_installation {\n dev_overrides {\n \"susumutomita/kintone\" = %q\n }\n direct {}\n}\n", filepath.Dir(provider))))
-	put("main.tf", []byte(`
+	config := `
 terraform {
  required_providers {
   kintone = { source = "susumutomita/kintone" }
@@ -191,12 +202,16 @@ resource "kintone_app" "fixture" {
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code="operator"},accessibility="WRITE"}]}])
  pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
 }
-`))
+`
+	if failRecords {
+		config = strings.Replace(config, "name = \"Fixture app\"", "name = \"Fixture app\"\n retain_on_destroy = true", 1)
+	}
+	put("main.tf", []byte(config))
 	run := func(want int, args ...string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, terraform, append(args, "-no-color")...)
+		cmd := exec.CommandContext(ctx, terraform, append([]string{args[0], "-no-color"}, args[1:]...)...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "TF_CLI_CONFIG_FILE="+filepath.Join(dir, "terraform.rc"), "TF_LOG=TRACE", "TF_LOG_PATH="+filepath.Join(dir, "trace.log"), "TF_INPUT=0", "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1", "KINTONE_BASE_URL="+server.URL, "KINTONE_USERNAME=operator", "KINTONE_PASSWORD="+password, "SSL_CERT_FILE="+filepath.Join(dir, "cert.pem"))
 		output, e := cmd.CombinedOutput()
@@ -225,6 +240,61 @@ resource "kintone_app" "fixture" {
 		if code != want {
 			t.Fatalf("Terraform %s exit %d want %d: %s", args[0], code, want, output)
 		}
+	}
+	if failRecords {
+		run(1, "apply", "-auto-approve")
+		// The framework/core marks Create failures as tainted despite retaining
+		// known response state. Verify both the checkpoint and the absence of
+		// any mutation when a repeat apply is attempted.
+		data, err := os.ReadFile(filepath.Join(dir, "terraform.tfstate"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state struct {
+			Resources []struct {
+				Type      string
+				Instances []struct {
+					Status     string
+					Attributes map[string]any
+				}
+			}
+		}
+		if json.Unmarshal(data, &state) != nil {
+			t.Fatal("failed state not decodable")
+		}
+		found := false
+		for _, resource := range state.Resources {
+			if resource.Type == "kintone_app" {
+				for _, instance := range resource.Instances {
+					if instance.Status == "tainted" && instance.Attributes["id"] == "42" && instance.Attributes["initial_stage"] == "records_submitting" {
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatal("tainted state did not retain app ID and submitting checkpoint")
+		}
+		run(1, "apply", "-auto-approve")
+		mu.Lock()
+		if appCreates != 1 || deploys != 1 || inserts != 1 {
+			t.Error("retry repeated mutation")
+		}
+		mu.Unlock()
+		// An operator inspects the synthetic state/fixture first. The explicit
+		// opt-in and manual untaint are NOT automatic recovery and are only
+		// exercised here after positive proof of the expected owned app/roster.
+		config = strings.Replace(config, "retain_on_destroy = true", "retain_on_destroy = true\n allow_checkpoint_resume = true", 1)
+		put("main.tf", []byte(config))
+		run(0, "untaint", "kintone_app.fixture")
+		run(0, "apply", "-auto-approve")
+		run(0, "plan", "-detailed-exitcode")
+		mu.Lock()
+		defer mu.Unlock()
+		if appCreates != 1 || deploys != 1 || inserts != 1 || revision != liveRevision+1 || string(live["record"]) == string(preview["record"]) {
+			t.Fatal("recovery repeated mutation or lost pending ACL")
+		}
+		return
 	}
 	run(0, "apply", "-auto-approve")
 	run(0, "plan", "-detailed-exitcode")

@@ -32,26 +32,28 @@ type AppResource struct{ client appAPI }
 
 var _ resource.ResourceWithConfigure = &AppResource{}
 var _ resource.ResourceWithImportState = &AppResource{}
+var _ resource.ResourceWithModifyPlan = &AppResource{}
 
 func NewAppResource() resource.Resource { return &AppResource{} }
 
 type appModel struct {
-	ID               types.String `tfsdk:"id"`
-	Name             types.String `tfsdk:"name"`
-	Description      types.String `tfsdk:"description"`
-	Rights           types.List   `tfsdk:"rights"`
-	Retain           types.Bool   `tfsdk:"retain_on_destroy"`
-	InitialFields    types.String `tfsdk:"initial_fields_json"`
-	InitialRecords   types.String `tfsdk:"initial_records_json"`
-	InitialRecordIDs types.String `tfsdk:"initial_record_ids_json"`
-	ManagedSpace     types.String `tfsdk:"managed_space_json"`
-	ManagedFields    types.String `tfsdk:"managed_fields_json"`
-	ManagedRecords   types.String `tfsdk:"managed_records_json"`
-	RecordRights     types.String `tfsdk:"record_rights_json"`
-	FieldRights      types.String `tfsdk:"field_rights_json"`
-	PendingACL       types.String `tfsdk:"pending_acl_json"`
-	ManagedRevision  types.String `tfsdk:"managed_revision"`
-	InitialStage     types.String `tfsdk:"initial_stage"`
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Description           types.String `tfsdk:"description"`
+	Rights                types.List   `tfsdk:"rights"`
+	Retain                types.Bool   `tfsdk:"retain_on_destroy"`
+	InitialFields         types.String `tfsdk:"initial_fields_json"`
+	InitialRecords        types.String `tfsdk:"initial_records_json"`
+	InitialRecordIDs      types.String `tfsdk:"initial_record_ids_json"`
+	ManagedSpace          types.String `tfsdk:"managed_space_json"`
+	ManagedFields         types.String `tfsdk:"managed_fields_json"`
+	ManagedRecords        types.String `tfsdk:"managed_records_json"`
+	RecordRights          types.String `tfsdk:"record_rights_json"`
+	FieldRights           types.String `tfsdk:"field_rights_json"`
+	PendingACL            types.String `tfsdk:"pending_acl_json"`
+	AllowCheckpointResume types.Bool   `tfsdk:"allow_checkpoint_resume"`
+	ManagedRevision       types.String `tfsdk:"managed_revision"`
+	InitialStage          types.String `tfsdk:"initial_stage"`
 }
 type rightModel struct {
 	Type        types.String `tfsdk:"entity_type"`
@@ -101,6 +103,7 @@ func (r *AppResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 		"record_rights_json":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed record ACL, including filterCond."},
 		"field_rights_json":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed field ACL."},
 		"pending_acl_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), Description: "Intentional preview-only ACL: kind record or field, rights array. Never automatically deployed."},
+		"allow_checkpoint_resume": b("Explicit opt-in for an inspected post-deployment checkpoint. Does not bypass Terraform taint or allow uncertain record reinsertion."),
 		"managed_revision":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Last acknowledged app revision at initialization; not a health check."},
 		"initial_fields_json":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of text field definitions (code, label, required, unique). Not reconciled on refresh. Changing this requires replacement, which default destroy protection blocks."},
 		"initial_records_json":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, Default: stringdefault.StaticString("[]"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "Creation-only JSON array of synthetic record objects. Stored in state despite sensitive display. Never use customer data. Not reseeded on update."},
@@ -108,7 +111,7 @@ func (r *AppResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 		"initial_stage":           schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Last checkpoint of initialization; not a health check. Failed initialization requires manual reconciliation, not automatic retry."},
 		"name":                    schema.StringAttribute{Required: true},
 		"description":             schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("")},
-		"retain_on_destroy":       b("Explicitly allow Terraform to forget this app while retaining it remotely. Default false blocks destroy, since no documented delete API is implemented. Does not clean up permissions or data."),
+		"retain_on_destroy":       b("For legacy standalone apps only, explicitly allow Terraform to forget this app while retaining it remotely. Default false blocks destroy, since no documented delete API is implemented. Does not clean up permissions or data."),
 		"rights": schema.ListNestedAttribute{Required: true, Description: "Complete ordered app ACL, not an additive grant. Preserve the provisioning user's management access. Array order controls precedence. Omitted flags are false.", NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 			"entity_type":  schema.StringAttribute{Required: true, Description: "USER, GROUP, ORGANIZATION or CREATOR."},
 			"entity_code":  schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("")},
@@ -274,7 +277,7 @@ func (r *AppResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	}
 	if enabledManaged(m) {
 		if m.InitialStage.ValueString() != "complete" {
-			resp.Diagnostics.AddError("Managed app initialization incomplete", fmt.Sprintf("App %s remains in state at checkpoint %s. Inspect before retrying; no automatic repeated creation.", m.ID.ValueString(), m.InitialStage.ValueString()))
+			resp.Diagnostics.AddWarning("Managed app initialization incomplete", fmt.Sprintf("App %s remains in state at checkpoint %s. No automatic repeated creation; check identity and checkpoint before recovery.", m.ID.ValueString(), m.InitialStage.ValueString()))
 			return
 		}
 		managed, ok := r.client.(managedAppAPI)
@@ -364,8 +367,12 @@ func (r *AppResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	if enabledManaged(m) {
 		// Phase 3 will implement scoped restoration; until then do not deploy
 		// intentional or unrelated preview settings, even for this opt-in mode.
-		if !sameManagedConfiguration(m, prior) || prior.InitialStage.ValueString() != "complete" {
+		if !sameManagedConfiguration(m, prior) {
 			resp.Diagnostics.AddError("Managed app reconciliation not implemented", "Managed app settings changed; no preview writes or deployment performed. Reconciliation is the next phase.")
+			return
+		}
+		if prior.InitialStage.ValueString() != "complete" {
+			r.resumeManaged(ctx, m, prior, p, resp)
 			return
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
@@ -389,6 +396,10 @@ func (r *AppResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	var m appModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if enabledManaged(m) {
+		resp.Diagnostics.AddError("Managed app cleanup requires its containing space", fmt.Sprintf("App %s remains tracked; managed app destruction/replacement is not yet implemented. This includes incomplete initialization. No independent deletion or forget is allowed.", m.ID.ValueString()))
 		return
 	}
 	if !m.Retain.ValueBool() {

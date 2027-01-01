@@ -15,7 +15,7 @@ func fixtureManagedSpec(c *Client) ManagedAppSpec {
 	return ManagedAppSpec{
 		Space: ManagedSpace{Origin: c.Origin(), Created: true, Identity: SpaceIdentity{ID: "20", ThreadID: "30", Creator: c.username}},
 		Name:  "Fixture", Description: "Synthetic",
-		Rights:       json.RawMessage(`[{"entity":{"type":"USER","code":"operator"},"appEditable":true}]`),
+		Rights:       json.RawMessage(`[{"entity":{"type":"USER","code":"operator"},"appEditable":true,"recordViewable":true,"recordAddable":true}]`),
 		Fields:       []FormField{{Type: "SINGLE_LINE_TEXT", Code: "title", Label: "Title", Required: true, Unique: true}, {Type: "DROP_DOWN", Code: "kind", Label: "Kind", Options: []string{"one", "two"}}, {Type: "CHECK_BOX", Code: "tags", Label: "Tags", Options: []string{"a", "b"}}},
 		RecordRights: []RecordRight{{FilterCond: `kind = "one"`, Entities: []RecordPermission{{Entity: Entity{"USER", "operator"}, Viewable: true}}}},
 		FieldRights:  []FieldRight{{Code: "title", Entities: []FieldPermission{{Entity: Entity{"USER", "operator"}, Accessibility: "WRITE"}}}},
@@ -35,6 +35,7 @@ type managedFixture struct {
 	preview, live             map[string]json.RawMessage
 	properties                json.RawMessage
 	recorded                  map[string]ManagedFieldValue
+	failAfterInsert           bool
 }
 
 func managedAppMock(t *testing.T, fail string, occurrence int) (*Client, *managedFixture) {
@@ -125,9 +126,14 @@ func managedAppMock(t *testing.T, fail string, occurrence int) (*Client, *manage
 			} else {
 				f.recorded = a[0]
 			}
+			if f.failAfterInsert {
+				w.WriteHeader(503)
+				fmt.Fprint(w, `{"code":"MOCK_UNKNOWN"}`)
+				return
+			}
 			fmt.Fprint(w, `{"ids":["10"],"revisions":["1"]}`)
 		case "GET /k/v1/records.json":
-			if r.URL.Query().Get("query") != "$id in (10) limit 100" {
+			if r.URL.Query().Get("query") != "$id in (10) limit 100" && r.URL.Query().Get("query") != "limit 2" {
 				t.Error("unbounded records read")
 			}
 			reply(map[string]any{"records": []any{map[string]any{"$id": map[string]string{"value": "10"},
@@ -220,5 +226,40 @@ func TestManagedAppRejectsMissingOrInvalidFieldsBeforeCreate(t *testing.T) {
 	s.Records[0]["kind"] = ManagedFieldValue{Value: json.RawMessage(`"unknown"`)}
 	if err := c.InitManagedApp(context.Background(), s, func(ManagedProgress) error { return nil }); err == nil || len(f.writes) != 0 {
 		t.Fatal("invalid fixture accepted")
+	}
+}
+
+func TestManagedAppRecoveryAfterUnknownRecordSubmission(t *testing.T) {
+	c, f := managedAppMock(t, "", 0)
+	f.failAfterInsert = true
+	s := fixtureManagedSpec(c)
+	var p ManagedProgress
+	err := c.InitManagedApp(context.Background(), s, func(q ManagedProgress) error { p = q; return nil })
+	if err == nil || p.Stage != "records_submitting" || f.inserts != 1 {
+		t.Fatal("unknown submission fixture failed")
+	}
+	err = c.ResumeManagedApp(context.Background(), s, p, func(q ManagedProgress) error { p = q; return nil })
+	if err != nil || p.Stage != "complete" || !reflect.DeepEqual(p.RecordIDs, []string{"10"}) || f.inserts != 1 || f.creates != 1 || f.deploys != 1 {
+		t.Fatalf("recovery=%v checkpoint=%+v", err, p)
+	}
+}
+func TestManagedAppRecoveryRefusesChangedRevisionAndNonmatchingRoster(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		c, f := managedAppMock(t, "", 0)
+		f.failAfterInsert = true
+		s := fixtureManagedSpec(c)
+		var p ManagedProgress
+		if err := c.InitManagedApp(context.Background(), s, func(q ManagedProgress) error { p = q; return nil }); err == nil {
+			t.Fatal("fixture failed")
+		}
+		if changed {
+			f.revision++
+		} else {
+			f.recorded["title"] = ManagedFieldValue{Value: json.RawMessage(`"other"`)}
+		}
+		writes := len(f.writes)
+		if err := c.ResumeManagedApp(context.Background(), s, p, func(ManagedProgress) error { return nil }); err == nil || len(f.writes) != writes {
+			t.Fatal("ambiguous recovery wrote remote state")
+		}
 	}
 }

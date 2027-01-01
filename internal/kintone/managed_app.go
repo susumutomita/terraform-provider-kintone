@@ -130,6 +130,9 @@ func PlanManagedAppCreation(s ManagedAppSpec) ([]string, error) {
 	if err := validateRights(s.Rights); err != nil {
 		return nil, err
 	}
+	if err := validateManagedAdministrator(s); err != nil {
+		return nil, err
+	}
 	known := map[string]FormField{}
 	for _, f := range s.Fields {
 		if !validFixtureText(f.Code) || !validFixtureText(f.Label) || strings.HasPrefix(f.Code, "$") {
@@ -555,8 +558,14 @@ func (c *Client) InitManagedApp(ctx context.Context, s ManagedAppSpec, checkpoin
 			return err
 		}
 	}
-	o, err := c.ReadManagedApp(ctx, p.AppID, s.Space, func() string {
-		if s.Pending != nil {
+	if err := c.verifyManagedDefinition(ctx, p.AppID, s, true); err != nil {
+		return err
+	}
+	return save("complete")
+}
+func (c *Client) verifyManagedDefinition(ctx context.Context, id string, s ManagedAppSpec, pending bool) error {
+	o, err := c.ReadManagedApp(ctx, id, s.Space, func() string {
+		if pending && s.Pending != nil {
 			return s.Pending.Kind
 		}
 		return ""
@@ -567,7 +576,7 @@ func (c *Client) InitManagedApp(ctx context.Context, s ManagedAppSpec, checkpoin
 	if !equalAppRights(o.Rights, s.Rights) {
 		return errors.New("deployed app ACL differs")
 	}
-	if err := c.verifyManagedFields(ctx, p.AppID, s.Fields); err != nil {
+	if err := c.verifyManagedFields(ctx, id, s.Fields); err != nil {
 		return err
 	}
 	if o.Name != s.Name || o.Description != s.Description {
@@ -580,13 +589,13 @@ func (c *Client) InitManagedApp(ctx context.Context, s ManagedAppSpec, checkpoin
 			return errors.New("deployed permission readback differs")
 		}
 	}
-	if s.Pending != nil {
+	if pending && s.Pending != nil {
 		want, _ := NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)
 		if !bytes.Equal(want, o.Pending.Rights) {
 			return errors.New("pending permission readback differs")
 		}
 	}
-	return save("complete")
+	return nil
 }
 func (c *Client) addManagedRecords(ctx context.Context, id string, records []map[string]ManagedFieldValue) ([]string, error) {
 	var r struct {
@@ -612,6 +621,17 @@ func (c *Client) addManagedRecords(ctx context.Context, id string, records []map
 }
 
 func (c *Client) verifyManagedRecords(ctx context.Context, id string, ids []string, s ManagedAppSpec) error {
+	if len(ids) == 0 || len(ids) > 100 || len(ids) != len(s.Records) {
+		return errors.New("invalid managed record verification set")
+	}
+	seenIDs := map[string]bool{}
+	for _, rid := range ids {
+		if validID(rid) != nil || seenIDs[rid] {
+			return errors.New("invalid managed record ID")
+		}
+		seenIDs[rid] = true
+	}
+
 	var r struct {
 		Records []map[string]struct {
 			Type  string          `json:"type"`
@@ -658,6 +678,27 @@ func (c *Client) verifyManagedRecords(ctx context.Context, id string, ids []stri
 
 // Compare the documented permissions rather than presentation fields in the API
 // or the white space of user-supplied JSON.
+// Preserve direct app management for the recorded creator. When synthetic
+// records are requested, also require the direct app-level insert/read rights;
+// conditional record and field restrictions are verified by read-back.
+func validateManagedAdministrator(s ManagedAppSpec) error {
+	var rights []struct {
+		Entity         Entity `json:"entity"`
+		AppEditable    bool   `json:"appEditable"`
+		RecordViewable bool   `json:"recordViewable"`
+		RecordAddable  bool   `json:"recordAddable"`
+	}
+	if json.Unmarshal(s.Rights, &rights) != nil || len(rights) == 0 {
+		return errors.New("managed app requires explicit administrator ACL")
+	}
+	// The creator's direct user entry or CREATOR must be first to preserve
+	// ordered precedence. Other entities may have more restrictive grants.
+	owner := rights[0]
+	if !((owner.Entity.Type == "USER" && owner.Entity.Code == s.Space.Identity.Creator) || (owner.Entity.Type == "CREATOR" && owner.Entity.Code == "")) || !owner.AppEditable || len(s.Records) > 0 && (!owner.RecordViewable || !owner.RecordAddable) {
+		return errors.New("first managed app ACL entry must preserve creator management and initial-record read/add rights")
+	}
+	return nil
+}
 func equalAppRights(a, b json.RawMessage) bool {
 	type permission struct {
 		Entity           Entity `json:"entity"`

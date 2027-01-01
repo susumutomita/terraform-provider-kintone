@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/susumutomita/terraform-provider-kintone/internal/kintone"
@@ -28,7 +29,7 @@ func enabledManaged(m appModel) bool {
 	return m.ManagedSpace.IsUnknown() || jsonValue(m.ManagedSpace, "null") != "null"
 }
 func hasManagedConfig(m appModel) bool {
-	return jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
+	return m.AllowCheckpointResume.ValueBool() || jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
 }
 func decodeManaged(v types.String, fallback string, out any) error {
 	if v.IsUnknown() {
@@ -120,6 +121,9 @@ func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json
 	}
 }
 func normalizeManagedDefaults(m *appModel) {
+	if m.AllowCheckpointResume.IsNull() {
+		m.AllowCheckpointResume = types.BoolValue(false)
+	}
 	for _, f := range []struct {
 		v        *types.String
 		fallback string
@@ -165,4 +169,65 @@ func refreshACL(kind string, old types.String, value any) types.String {
 		return old
 	}
 	return refreshJSON(old, value)
+}
+
+// A non-tainted incomplete instance may request the explicitly opted-in narrow
+// resume. Terraform Core does not pass tainted prior state to planning, so
+// this cannot override Terraform's mandatory replacement after Create errors.
+func (r *AppResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return
+	}
+	var prior, plan appModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !enabledManaged(prior) || prior.InitialStage.ValueString() == "complete" {
+		return
+	}
+	if !plan.AllowCheckpointResume.ValueBool() || !kintone.ManagedResumeStages(prior.InitialStage.ValueString()) {
+		resp.Diagnostics.AddError("Checkpoint recovery not eligible", "Inspect the recorded app and stage. No automatic recreation or unverified resume.")
+		return
+	}
+	for _, name := range []string{"initial_stage", "managed_revision", "initial_record_ids_json"} {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(name), types.StringUnknown())...)
+	}
+}
+func (r *AppResource) resumeManaged(ctx context.Context, m, prior appModel, rights json.RawMessage, resp *resource.UpdateResponse) {
+	if !m.AllowCheckpointResume.ValueBool() || !kintone.ManagedResumeStages(prior.InitialStage.ValueString()) {
+		resp.Diagnostics.AddError("Managed recovery not approved or eligible", "Inspect the recorded checkpoint; no remote changes performed.")
+		return
+	}
+	c, ok := r.client.(interface {
+		ResumeManagedApp(context.Context, kintone.ManagedAppSpec, kintone.ManagedProgress, func(kintone.ManagedProgress) error) error
+	})
+	if !ok {
+		resp.Diagnostics.AddError("Managed recovery unavailable", "Provider client does not support recovery.")
+		return
+	}
+	s, err := managedSpec(m, rights)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid managed configuration", err.Error())
+		return
+	}
+	p := kintone.ManagedProgress{AppID: prior.ID.ValueString(), Revision: prior.ManagedRevision.ValueString(), Stage: prior.InitialStage.ValueString()}
+	if json.Unmarshal([]byte(prior.InitialRecordIDs.ValueString()), &p.RecordIDs) != nil {
+		resp.Diagnostics.AddError("Invalid record checkpoint", "Inspect state before retrying.")
+		return
+	}
+	err = c.ResumeManagedApp(ctx, s, p, func(p kintone.ManagedProgress) error {
+		m.ID = types.StringValue(p.AppID)
+		m.ManagedRevision = types.StringValue(p.Revision)
+		m.InitialStage = types.StringValue(p.Stage)
+		b, _ := json.Marshal(p.RecordIDs)
+		m.InitialRecordIDs = types.StringValue(string(b))
+		ds := resp.State.Set(ctx, &m)
+		resp.Diagnostics.Append(ds...)
+		if ds.HasError() {
+			return errors.New("cannot checkpoint recovery")
+		}
+		return nil
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("Managed recovery incomplete", fmt.Sprintf("App %s: %s", prior.ID.ValueString(), err.Error()))
+	}
 }

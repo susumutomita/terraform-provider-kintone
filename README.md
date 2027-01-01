@@ -129,7 +129,7 @@ The legacy standalone app and its default preview protection are unchanged.
   `label`, optional `required`, `unique` (text only), and `options` (ordered
   choice labels). Supported: SINGLE_LINE_TEXT, DROP_DOWN, RADIO_BUTTON,
   CHECK_BOX, MULTI_SELECT. RADIO_BUTTON defaults to the first configured option.
-- `rights`: complete ordered deployed app ACL, as before.
+- `rights`: complete ordered deployed app ACL, as before. Its first entry must preserve the provisioning creator’s management access (and record read/add permission when initial records are requested).
 - `record_rights_json`: ordered record permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-record-permissions/), including `filterCond`.
 - `field_rights_json`: ordered field permission array in the [API shape](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-field-permissions/).
 - `managed_records_json`: synthetic records only; each field is an object with
@@ -144,10 +144,22 @@ previous returned revision. A live app, fields, all three deployed ACL types,
 records, and intentional pending ACL are read back. Existing state and IDs are
 checkpointed after each acknowledged stage; on errors the provider stops rather
 than blindly creating another app or inserting the roster twice. Unknown
-outcomes and Terraform's tainted-create semantics mean automatic recovery
+outcomes and [Terraform's tainted-create semantics](https://developer.hashicorp.com/terraform/plugin/framework/resources/create) mean automatic recovery
 after a failed creation is **not yet supported**. Inspect the preserved ID,
 revision, stage and record IDs before retrying. Managed-app drift restoration
 and parent-space cascade cleanup are the next phase; this phase does not
-enable independent app deletion or relax the existing retain-on-destroy guard.
-JavaScript is not supported in this phase. No real tenant has been tested;
+enable independent app deletion or relax the existing retain-on-destroy guard. Managed mode currently refuses even a forget/replacement, including when retain_on_destroy was set; that prevents a tainted instance from silently creating a second app. Parent-space cleanup is phase 3.
+For a **positively inspected post-deployment checkpoint only**, the explicit
+`allow_checkpoint_resume = true` opt-in permits recovery after a maintainer
+has confirmed the recorded Terraform instance and resolved its taint.
+Do not untaint an unverified instance. An uncertain record submission is
+recoverable only when a declared unique text field identifies every expected
+record and the entire configured roster can be positively read back.
+The provider never inserts records or deploys settings during recovery. A
+missing record, changed revision, unexpected pending edit, wrong identity,
+or pre-deployment checkpoint is refused. Automatic next-apply recovery from
+failed Create remains unresolved; Terraform Core plans replacement from a
+null prior value for tainted instances, and the public app delete API has not
+been established. A single apply after a failed creation cannot be guaranteed
+without changing the lifecycle design. JavaScript is not supported in this phase. No real tenant has been tested;
 the ordinary CI uses a local TLS fake and actual Terraform executable.
