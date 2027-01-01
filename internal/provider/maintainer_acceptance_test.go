@@ -22,6 +22,9 @@ import (
 // tenant. It is an explicitly opted-in maintainer-only test using a dedicated
 // synthetic fixture, with real credentials supplied solely via environment.
 func TestTerraformMaintainerAcceptance(t *testing.T) {
+	if os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Skip("real tenant acceptance is disabled in CI")
+	}
 	if os.Getenv("KINTONE_RUN_REAL_ACCEPTANCE") != "I_CONFIRM_DISPOSABLE_TEST_SPACE" {
 		t.Skip("maintainer-only acceptance is not enabled")
 	}

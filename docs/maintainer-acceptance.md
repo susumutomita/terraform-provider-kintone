@@ -3,7 +3,7 @@
 This is **not** an ordinary CI test. Implementation contributors must not run
 it against a real tenant. It is for an authorized maintainer with dedicated
 credentials and a disposable test template, after reviewing all current
-limitations in the README. The default Go suite skips it. The same fixture
+limitations in the README. The default Go suite skips it; it is hard-disabled whenever CI or GitHub Actions is detected, even if the opt-in variable is accidentally present. The same fixture
 generator is exercised separately by the normal TLS loopback Terraform
 acceptance; that test never contacts a real tenant.
 

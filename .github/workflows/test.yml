@@ -20,6 +20,10 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
       - run: go build ./...
+      - name: Verify real tenant acceptance stays disabled
+        run: |
+          env -u KINTONE_RUN_REAL_ACCEPTANCE -u KINTONE_BASE_URL -u KINTONE_USERNAME -u KINTONE_PASSWORD \
+            go test ./internal/provider -run '^TestTerraformMaintainerAcceptance$' -count=1 -v
       - name: Terraform CLI loopback acceptance
         run: |
           set -euo pipefail
