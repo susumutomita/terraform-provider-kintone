@@ -29,9 +29,6 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	if e.Code != "" {
-		return fmt.Sprintf("kintone API returned HTTP %d (%s)", e.StatusCode, e.Code)
-	}
 	return fmt.Sprintf("kintone API returned HTTP %d", e.StatusCode)
 }
 
@@ -40,6 +37,7 @@ func (e *APIError) Error() string {
 type Client struct {
 	baseURL       string
 	auth          string
+	username      string
 	httpClient    *http.Client
 	pollInterval  time.Duration
 	deployTimeout time.Duration
@@ -53,7 +51,7 @@ func NewClient(baseURL, username, password string) (*Client, error) {
 	if username == "" || password == "" || strings.Contains(username, ":") {
 		return nil, errors.New("username and password are required; username must not contain a colon")
 	}
-	return &Client{baseURL: strings.TrimSuffix(u.String(), "/"), auth: base64.StdEncoding.EncodeToString([]byte(username + ":" + password)), httpClient: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, pollInterval: time.Second, deployTimeout: 5 * time.Minute}, nil
+	return &Client{baseURL: strings.TrimSuffix(u.String(), "/"), auth: base64.StdEncoding.EncodeToString([]byte(username + ":" + password)), username: username, httpClient: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, pollInterval: time.Second, deployTimeout: 5 * time.Minute}, nil
 }
 
 // numberString accepts the string and number forms allowed by the API.
@@ -82,6 +80,10 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if method != http.MethodGet && !strings.HasPrefix(path, "/k/v1/preview/") && !fixtureCreate {
 		return errors.New("live mutations are prohibited except explicit fixture record creation")
 	}
+	return c.request(ctx, method, path, q, in, out)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, q url.Values, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)

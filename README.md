@@ -6,16 +6,19 @@ Experimental, unofficial Terraform Plugin Framework provider for **an existing d
 
 `kintone_app` creates a preview app, updates its name/description and complete ordered app ACL, deploys the settings and waits for deployment. Refresh reads deployed settings to expose GUI drift. Import accepts an existing numeric app ID.
 
+`kintone_space` creates a normal space from a template, defaults to private, reads its name/privacy/explicit members, and supports scoped updates. Deletion requires `delete_on_destroy = true` and an identity recorded by this resource at create time. Importing an existing space is not supported.
+
 This is **not yet a complete TenkaCloud exercise**: record/field ACLs, participant provisioning, per-user grading and TenkaCloud integration are not implemented. Optional creation-only text fields and synthetic fixture records are experimental. No real kintone acceptance tests have been run.
 
 ## Safety and ownership
 
 - Use a dedicated test tenant, never a production app for initial testing. ACL writes replace the entire ACL; omitted principals may lose access. Include a named provisioning administrator with `app_editable = true` and keep break-glass administrative access.
-- The provider authenticates as one user with `KINTONE_USERNAME` / `KINTONE_PASSWORD` using HTTPS. API tokens alone cannot create apps. OAuth, guest spaces, additional Basic authentication and MFA login flows are not implemented. Do not put passwords in `.tf` files, CLI arguments, logs or Git. Terraform state/plan files can contain sensitive information; secure them.
+- The provider authenticates as one user with `KINTONE_USERNAME` / `KINTONE_PASSWORD` using HTTPS. API tokens alone cannot create apps. OAuth, guest spaces, additional Basic authentication and MFA login flows are not implemented. Pass the password only through `KINTONE_PASSWORD`; the previous optional HCL password attribute is removed. Do not put passwords in `.tf` files, CLI arguments, logs or Git. Terraform state/plan files can contain sensitive information; secure them.
 - App deployment publishes **all preview changes**, not only the fields managed by this provider. Updates fail if live and preview revisions differ. Do not edit preview settings concurrently; exact revisions guard writes/deploy, but there is no multi-request transaction or automatic rollback.
 - Failed create retains the app ID in state after the server returns it. A network timeout during initial creation can still have an unknown outcome: inspect the tenant before retrying so you do not create duplicates. Failed configuration/deployment can leave pending drafts. Resolve the draft manually before retrying, or import the completed app.
 - No public app deletion API is implemented. Destroy **fails by default**. Set `retain_on_destroy = true` and apply before destroy to intentionally forget it from state without any remote deletion. Permissions and data remain. This is NOT cleanup and not an automatic environment reset.
-- Read errors, including access denied and not-found responses, preserve state instead of treating the app as deleted.
+- App read errors, including access denied and not-found responses, preserve state instead of treating the app as deleted. Space ownership is bound to the creating tenant, user, ID and original thread; ambiguous identity or permission errors retain state rather than proceeding. Space deletion currently uses a structured HTTP 404 response in the mock contract; the real service’s missing-space response still requires maintainer validation.
+- Space deletion is deliberately opt-in. A disposable space can contain apps; deleting it can also remove those apps. Do not move existing apps into a provider-managed exercise space. App placement and per-app cleanup verification are not implemented yet.
 - The provider never provisions a contract/tenant or installs software on kintone. Confirm applicable developer-license/education usage terms with Cybozu before training use.
 
 ## Local development
@@ -97,3 +100,17 @@ These are optimistic concurrency safeguards, not an exclusive lock or transactio
 These are **initialization inputs**, not continuously managed fields/records. Refresh does not detect fixture or form drift, and update never reseeds. Changing either input requires resource replacement; default destroy protection blocks it. Even whitespace-only JSON changes can request replacement. `initial_stage` and `initial_record_ids_json` are recovery metadata, not live health or a current data inventory.
 
 Checkpoints update the resource response state, which Terraform receives when the operation returns. They are **not a durable write-ahead log**: a provider/process crash can lose IDs before Terraform stores them. Do not retry blindly. A normal returned error preserves the latest available IDs/stage, but failed creation may be tainted and require manual reconciliation. No automatic resume, rollback, or cleanup exists. Sensitive display of initial records does not encrypt Terraform state; use synthetic data only.
+
+## Disposable space (first phase)
+
+A template and provisioning user already existing in the dedicated tenant are required. The provisioning user must be explicitly included as a space administrator. The provider does not delete or import spaces it did not create.
+
+See `examples/space/main.tf` for a generic configuration with deletion opt-in. Read-back verifies the space and membership on creation and update. A failure to verify deletion retains the recorded ID so the next destroy can retry; an incomplete creation without a verified identity is retained for manual inspection. Template replacement requires deletion opt-in before destroying the old space.
+
+- [Create space from template](https://kintone.dev/en/docs/kintone/rest-api/spaces/add-space-from-template/)
+- [Get space](https://kintone.dev/en/docs/kintone/rest-api/spaces/get-space/)
+- [Update space](https://kintone.dev/en/docs/kintone/rest-api/spaces/update-space/)
+- [Space members](https://kintone.dev/en/docs/kintone/rest-api/spaces/get-space-members/)
+- [Delete space](https://cybozu.dev/ja/kintone/docs/rest-api/spaces/delete-space/)
+
+Phase 1 has local TLS mock and resource-state tests. Real kintone and complete app lifecycle are unverified. No production tenant should be used for testing.
