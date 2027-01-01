@@ -52,6 +52,7 @@ type appModel struct {
 	RecordRights     types.String `tfsdk:"record_rights_json"`
 	FieldRights      types.String `tfsdk:"field_rights_json"`
 	PendingACL       types.String `tfsdk:"pending_acl_json"`
+	DesktopJS        types.String `tfsdk:"desktop_js_json"`
 	RestoreAfterPlay types.Bool   `tfsdk:"restore_after_play"`
 	ManagedDrift     types.String `tfsdk:"managed_drift"`
 	ManagedRevision  types.String `tfsdk:"managed_revision"`
@@ -105,6 +106,7 @@ func (r *AppResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 		"record_rights_json":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed record ACL, including filterCond."},
 		"field_rights_json":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered deployed field ACL."},
 		"pending_acl_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("null"), Description: "Intentional preview-only ACL: kind record or field, rights array. Never automatically deployed."},
+		"desktop_js_json":         schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "Ordered JavaScript files of the app, as objects with name and content. The complete customization, for all users on desktop. Needs a kintone administrator. Contents are in state and readable by every user of the app: no secrets."},
 		"restore_after_play":      b("Explicitly restore the declared settings and synthetic roster of this space-owned disposable app. Default false retains preview-protection behavior."),
 		"managed_drift":           schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Names of observed drift categories, without copying record data into state."},
 		"managed_revision":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "Last acknowledged app revision at initialization; not a health check."},

@@ -23,6 +23,7 @@ type ManagedAppSpec struct {
 	RecordRights      []RecordRight
 	FieldRights       []FieldRight
 	Records           []map[string]ManagedFieldValue
+	Scripts           []Script
 	Pending           *PendingACL
 }
 type FormField struct {
@@ -132,6 +133,9 @@ func ValidateManagedAppSpec(s ManagedAppSpec) error {
 		return err
 	}
 	if err := validateManagedAdministrator(s); err != nil {
+		return err
+	}
+	if err := validateScripts(s.Scripts); err != nil {
 		return err
 	}
 	known := map[string]FormField{}

@@ -21,6 +21,7 @@ type AppBaseline struct {
 	AppACL    json.RawMessage            `json:"app_acl"`
 	RecordACL json.RawMessage            `json:"record_acl"`
 	FieldACL  json.RawMessage            `json:"field_acl"`
+	Customize Customization              `json:"customization"`
 }
 type OwnedApp struct {
 	Space    ManagedSpace `json:"space"`
@@ -108,6 +109,14 @@ func (c *Client) readAppSnapshot(ctx context.Context, id string, preview bool) (
 		}
 		*item.dst = r.Rights
 	}
+	customize, rev2, err := c.readCustomization(ctx, id, preview)
+	if err != nil {
+		return b, err
+	}
+	if rev2 != b.Revision {
+		return b, errors.New("customization snapshot revision differs")
+	}
+	b.Customize = customize
 	// Catch interleaved edits across the separate GETs.
 	end, err := c.settings(ctx, id, preview)
 	if err != nil {
@@ -192,6 +201,9 @@ func InitialMutationPlan(base AppBaseline, s ManagedAppSpec) ([]string, error) {
 	}
 	if !equalACL("field", base.FieldACL, canonicalValue(s.FieldRights)) {
 		steps = append(steps, "field_acl_saved")
+	}
+	if !sameCustomization(base.Customize, desiredCustomization(s.Scripts)) {
+		steps = append(steps, "javascript_saved")
 	}
 	return steps, nil
 }
@@ -304,6 +316,13 @@ func MatchInitialPrefix(base, got AppBaseline, s ManagedAppSpec, steps []string,
 	}
 	if !equalACL("app", a, got.AppACL) || !equalACL("record", r, got.RecordACL) || !equalACL("field", f, got.FieldACL) {
 		return 0, errors.New("preview ACLs differ from initialization prefix")
+	}
+	customize := base.Customize
+	if applied["javascript_saved"] {
+		customize = desiredCustomization(s.Scripts)
+	}
+	if !sameCustomization(customize, got.Customize) {
+		return 0, errors.New("preview JavaScript differs from initialization prefix")
 	}
 	return n, nil
 }
@@ -442,6 +461,8 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 				rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/record/acl.json", id, p.Revision, "rights", s.RecordRights)
 			case "field_acl_saved":
 				rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/field/acl.json", id, p.Revision, "rights", s.FieldRights)
+			case "javascript_saved":
+				rev, err = c.writeScripts(ctx, id, p.Revision, s.Scripts)
 			default:
 				return errors.New("unknown initialization step")
 			}

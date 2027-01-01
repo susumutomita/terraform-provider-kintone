@@ -49,6 +49,9 @@ func snapshotManagedDifference(a, b AppBaseline) int {
 	if !equalACL("field", a.FieldACL, b.FieldACL) {
 		n++
 	}
+	if !sameCustomization(a.Customize, b.Customize) {
+		n++
+	}
 	return n
 }
 func finalPreviewACL(s ManagedAppSpec) (json.RawMessage, json.RawMessage, json.RawMessage) {
@@ -82,7 +85,7 @@ func PlanOwnedRestore(ref OwnedApp, s ManagedAppSpec, live, preview AppBaseline)
 	// Already deployed unrelated settings are preserved, never overwritten.
 	wantSettings := settingsWithDesired(s, live.Settings)
 	a, r, f := desiredACLs(s)
-	plan.Deploy = !sameRawMap(live.Settings, wantSettings) || !equalACL("app", live.AppACL, a) || !equalACL("record", live.RecordACL, r) || !equalACL("field", live.FieldACL, f)
+	plan.Deploy = !sameRawMap(live.Settings, wantSettings) || !equalACL("app", live.AppACL, a) || !equalACL("record", live.RecordACL, r) || !equalACL("field", live.FieldACL, f) || !sameCustomization(live.Customize, desiredCustomization(s.Scripts))
 	targetA, targetR, targetF := a, r, f
 	if !plan.Deploy {
 		// Live is already desired; directly restore the intended final preview.
@@ -100,6 +103,9 @@ func PlanOwnedRestore(ref OwnedApp, s ManagedAppSpec, live, preview AppBaseline)
 	}
 	if !equalACL("field", preview.FieldACL, targetF) {
 		plan.PreviewWrites = append(plan.PreviewWrites, "field")
+	}
+	if !sameCustomization(preview.Customize, desiredCustomization(s.Scripts)) {
+		plan.PreviewWrites = append(plan.PreviewWrites, "javascript")
 	}
 	if plan.Deploy && s.Pending != nil {
 		plan.PendingWrite = true
@@ -399,7 +405,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 	if resuming {
 		a, r, f := desiredACLs(s)
 		matches := func(x AppBaseline) bool {
-			return x.Revision == prior.Revision && sameRawMap(x.Settings, settingsWithDesired(s, live.Settings)) && matchFields(ref.Baseline.Fields, x.Fields, s.Fields) && equalACL("app", x.AppACL, a) && equalACL("record", x.RecordACL, r) && equalACL("field", x.FieldACL, f)
+			return x.Revision == prior.Revision && sameRawMap(x.Settings, settingsWithDesired(s, live.Settings)) && matchFields(ref.Baseline.Fields, x.Fields, s.Fields) && equalACL("app", x.AppACL, a) && equalACL("record", x.RecordACL, r) && equalACL("field", x.FieldACL, f) && sameCustomization(x.Customize, desiredCustomization(s.Scripts))
 		}
 		// Submitting the recorded revision again is safe only while the preview
 		// is exactly what was submitted and the live app is still behind it.
@@ -449,6 +455,8 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 			rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/record/acl.json", id, p.Revision, "rights", r)
 		case "field":
 			rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/field/acl.json", id, p.Revision, "rights", f)
+		case "javascript":
+			rev, err = c.writeScripts(ctx, id, p.Revision, s.Scripts)
 		default:
 			return errors.New("unknown restore stage")
 		}
@@ -473,7 +481,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		}
 		want := settingsWithDesired(s, live.Settings)
 		wa, wr, wf := desiredACLs(s)
-		if observed.Revision != p.Revision || !sameRawMap(observed.Settings, want) || !matchFields(ref.Baseline.Fields, observed.Fields, s.Fields) || !equalACL("app", observed.AppACL, wa) || !equalACL("record", observed.RecordACL, wr) || !equalACL("field", observed.FieldACL, wf) {
+		if observed.Revision != p.Revision || !sameRawMap(observed.Settings, want) || !matchFields(ref.Baseline.Fields, observed.Fields, s.Fields) || !equalACL("app", observed.AppACL, wa) || !equalACL("record", observed.RecordACL, wr) || !equalACL("field", observed.FieldACL, wf) || !sameCustomization(observed.Customize, desiredCustomization(s.Scripts)) {
 			return errors.New("restoration preview readback differs; no deploy")
 		}
 		if err = save("restore_deploy_submitting"); err != nil {
@@ -494,7 +502,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		return err
 	}
 	wa, wr, wf := desiredACLs(s)
-	if !equalACL("app", live.AppACL, wa) || !equalACL("record", live.RecordACL, wr) || !equalACL("field", live.FieldACL, wf) || !sameRawMap(live.Settings, settingsWithDesired(s, live.Settings)) {
+	if !equalACL("app", live.AppACL, wa) || !equalACL("record", live.RecordACL, wr) || !equalACL("field", live.FieldACL, wf) || !sameCustomization(live.Customize, desiredCustomization(s.Scripts)) || !sameRawMap(live.Settings, settingsWithDesired(s, live.Settings)) {
 		return errors.New("live restoration not confirmed")
 	}
 	if err = c.VerifyManagedApp(ctx, id, ref.Space); err != nil {
@@ -533,7 +541,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		}
 		// Exact final draft comparison prevents overwriting other pending edits.
 		finalA, finalR, finalF := finalPreviewACL(s)
-		if !sameRawMap(snap.Settings, settingsWithDesired(s, snap.Settings)) || !matchFields(ref.Baseline.Fields, snap.Fields, s.Fields) || !equalACL("app", snap.AppACL, finalA) || (s.Pending.Kind != "record" && !equalACL("record", snap.RecordACL, finalR)) || (s.Pending.Kind != "field" && !equalACL("field", snap.FieldACL, finalF)) {
+		if !sameRawMap(snap.Settings, settingsWithDesired(s, snap.Settings)) || !matchFields(ref.Baseline.Fields, snap.Fields, s.Fields) || !equalACL("app", snap.AppACL, finalA) || !sameCustomization(snap.Customize, desiredCustomization(s.Scripts)) || (s.Pending.Kind != "record" && !equalACL("record", snap.RecordACL, finalR)) || (s.Pending.Kind != "field" && !equalACL("field", snap.FieldACL, finalF)) {
 			return errors.New("unknown preview edit before pending restoration")
 		}
 		normalized, e := NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)

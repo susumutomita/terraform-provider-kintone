@@ -178,6 +178,7 @@ func maintainerFixtureJSON(t testing.TB, username, template, name string) []byte
 			"managed_records_json": j([]any{map[string]any{"title": map[string]any{"value": "sample"}, "category": map[string]any{"value": "one"}, "tags": map[string]any{"value": []string{"a"}}}}),
 			"record_rights_json":   j([]any{acl("category = \"one\""), acl("")}),
 			"field_rights_json":    j([]any{map[string]any{"code": "title", "entities": []any{map[string]any{"entity": grant, "accessibility": "WRITE"}}}}),
+			"desktop_js_json":      j([]any{map[string]any{"name": "panel.js", "content": "/* synthetic */"}}),
 			"pending_acl_json":     j(map[string]any{"kind": "record", "rights": []any{acl("category = \"two\""), acl("")}}),
 		}},
 	}}

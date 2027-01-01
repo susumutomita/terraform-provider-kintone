@@ -143,6 +143,12 @@ app and ordinary space mode are unchanged. An owned-app space must remain privat
 - `managed_records_json`: synthetic records only, each field object has a
   `value` string or string array for checkbox/multi-select. A configured
   unique text key on every record is required for retry without duplicates.
+- `desktop_js_json`: ordered list of [JavaScript files](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-customization/),
+  each with a `name` ending in `.js` and its `content` (at most 30 files of
+  512 KiB). It is the app's complete customization, for all users on desktop.
+  The provisioning user must be a kintone administrator to change it. Contents
+  are in the state and readable by every user of the app, so never put a
+  secret there. All of it lives in `internal/kintone/customization.go`.
 - `pending_acl_json`: null or object with `kind` ("record" or "field") and
   `rights`. It is saved last and never automatically deployed.
 
@@ -193,7 +199,7 @@ including an unconditional fallback, and direct write in every configured
 field ACL. A unique text key identifies each record.
 
 A subsequent ordinary plan reports drift categories; apply restores the
-declared deployed name/description and three ACL types, then reconciles
+declared deployed name/description, three ACL types and JavaScript, then reconciles
 the visible roster by unique key. It updates/deletes only exact observed
 record IDs and revisions in the verified owned app, inserts missing keys,
 and restores the intentional pending ACL last. An empty list removes every
@@ -224,7 +230,8 @@ or unverified parent stops. A 404 alone does not prove absence.
 A failed restoration retains the owned identity. An uncertain submitted
 deployment is settled by the next apply: it waits while one is running, goes
 on if the live app reads back as the recorded revision, and submits that
-revision again only if the preview is still exactly the same. JavaScript is not part of this step. Mock tests and ordinary
+revision again only if the preview is still exactly the same.
+Mock tests and ordinary
 Terraform CLI acceptance test the local contract only; actual tenant
 revision increments (also after a revert), effective ACLs and visibility semantics remain unverified.
 

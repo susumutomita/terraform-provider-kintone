@@ -28,7 +28,7 @@ func enabledManaged(m appModel) bool {
 	return m.ManagedSpace.IsUnknown() || jsonValue(m.ManagedSpace, "null") != "null"
 }
 func hasManagedConfig(m appModel) bool {
-	return m.RestoreAfterPlay.ValueBool() || jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
+	return m.RestoreAfterPlay.ValueBool() || jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null" || jsonValue(m.DesktopJS, "[]") != "[]"
 }
 func decodeManaged(v types.String, fallback string, out any) error {
 	if v.IsUnknown() {
@@ -81,7 +81,7 @@ func managedSpec(m appModel, rights json.RawMessage) (kintone.ManagedAppSpec, er
 		v        types.String
 		fallback string
 		out      any
-	}{{m.ManagedFields, "[]", &s.Fields}, {m.ManagedRecords, "[]", &s.Records}, {m.RecordRights, "[]", &s.RecordRights}, {m.FieldRights, "[]", &s.FieldRights}, {m.PendingACL, "null", &s.Pending}} {
+	}{{m.ManagedFields, "[]", &s.Fields}, {m.ManagedRecords, "[]", &s.Records}, {m.RecordRights, "[]", &s.RecordRights}, {m.FieldRights, "[]", &s.FieldRights}, {m.PendingACL, "null", &s.Pending}, {m.DesktopJS, "[]", &s.Scripts}} {
 		if err = decodeManaged(d.v, d.fallback, d.out); err != nil {
 			return s, err
 		}
@@ -145,7 +145,7 @@ func normalizeManagedDefaults(m *appModel) {
 	for _, f := range []struct {
 		v        *types.String
 		fallback string
-	}{{&m.ManagedSpace, "null"}, {&m.ManagedFields, "[]"}, {&m.ManagedRecords, "[]"}, {&m.RecordRights, "[]"}, {&m.FieldRights, "[]"}, {&m.PendingACL, "null"}, {&m.ManagedRevision, ""}} {
+	}{{&m.ManagedSpace, "null"}, {&m.ManagedFields, "[]"}, {&m.ManagedRecords, "[]"}, {&m.RecordRights, "[]"}, {&m.FieldRights, "[]"}, {&m.PendingACL, "null"}, {&m.DesktopJS, "[]"}, {&m.ManagedRevision, ""}} {
 		if f.v.IsNull() {
 			*f.v = types.StringValue(f.fallback)
 		}
@@ -177,7 +177,7 @@ func refreshPending(old types.String, value *kintone.PendingACL) types.String {
 	return refreshJSON(old, value)
 }
 func sameManagedConfiguration(a, b appModel) bool {
-	return a.Name.Equal(b.Name) && a.Description.Equal(b.Description) && a.Rights.Equal(b.Rights) && a.RecordRights.Equal(b.RecordRights) && a.FieldRights.Equal(b.FieldRights) && a.PendingACL.Equal(b.PendingACL) && a.ManagedFields.Equal(b.ManagedFields) && a.ManagedRecords.Equal(b.ManagedRecords) && a.ManagedSpace.Equal(b.ManagedSpace)
+	return a.Name.Equal(b.Name) && a.Description.Equal(b.Description) && a.Rights.Equal(b.Rights) && a.RecordRights.Equal(b.RecordRights) && a.FieldRights.Equal(b.FieldRights) && a.PendingACL.Equal(b.PendingACL) && a.DesktopJS.Equal(b.DesktopJS) && a.ManagedFields.Equal(b.ManagedFields) && a.ManagedRecords.Equal(b.ManagedRecords) && a.ManagedSpace.Equal(b.ManagedSpace)
 }
 
 func refreshACL(kind string, old types.String, value any) types.String {

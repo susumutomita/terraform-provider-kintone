@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,6 +43,8 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		{name: "owned_delete_opt_out"},
 		{name: "field_failure", fail: "fields", after: true},
 		{name: "settings_failure", fail: "settings", after: true},
+		{name: "javascript_failure", fail: "javascript", after: true},
+		{name: "javascript_upload_rejected", fail: "upload"},
 		{name: "app_acl_failure", fail: "app_acl", after: true},
 		{name: "record_acl_failure", fail: "record_acl", after: true},
 		{name: "field_acl_rejected", fail: "field_acl", after: false},
@@ -88,6 +91,8 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	var updates, recordDeletes, writes int
 	var unrelatedPending, movedApp, parentUnverified bool
 	var restoreDeployPolls, reverts int
+	files := map[string]*mockFile{}
+	var scripts, liveScripts []string
 	preview, live := map[string]json.RawMessage{"app": json.RawMessage(`[]`), "record": json.RawMessage(`[]`), "field": json.RawMessage(`[]`)}, map[string]json.RawMessage{}
 	deploymentStatus := ""
 	const password = "SYNTHETIC_MANAGED_TEST_MARKER"
@@ -119,6 +124,31 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			return
 		}
 		var body map[string]json.RawMessage
+		if r.URL.Path == "/k/v1/file.json" {
+			if r.Method == "GET" {
+				key := r.URL.Query().Get("fileKey")
+				if files[key] == nil {
+					notVisible()
+					return
+				}
+				_, _ = w.Write(files[key].content)
+				return
+			}
+			if fail("upload", false) {
+				return
+			}
+			f, header, err := r.FormFile("file")
+			if err != nil {
+				t.Error("invalid upload")
+				w.WriteHeader(400)
+				return
+			}
+			content, _ := io.ReadAll(f)
+			key := "upload-" + strconv.Itoa(len(files))
+			files[key] = &mockFile{header.Filename, content}
+			reply(map[string]string{"fileKey": key})
+			return
+		}
 		if r.Method != "GET" {
 			if json.NewDecoder(r.Body).Decode(&body) != nil {
 				t.Error("invalid request")
@@ -218,6 +248,45 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			_ = json.Unmarshal(body["name"], &name)
 			_ = json.Unmarshal(body["description"], &description)
 			next("settings")
+		case "PUT /k/v1/preview/app/customize.json":
+			if fail("javascript", false) {
+				return
+			}
+			var side struct {
+				JS []struct {
+					File struct{ FileKey string }
+				}
+			}
+			if string(body["scope"]) != `"ALL"` || json.Unmarshal(body["desktop"], &side) != nil {
+				t.Error("invalid customization")
+			}
+			scripts = nil
+			for _, f := range side.JS {
+				// kintone hands out another key for an attached file.
+				attached := "attached-" + strconv.Itoa(len(files))
+				files[attached] = files[f.File.FileKey]
+				scripts = append(scripts, attached)
+			}
+			next("javascript")
+		case "GET /k/v1/app/customize.json", "GET /k/v1/preview/app/customize.json":
+			shown, rev := scripts, revision
+			if r.URL.Path == "/k/v1/app/customize.json" {
+				shown, rev = liveScripts, liveRevision
+				if !deployed {
+					notVisible()
+					return
+				}
+			}
+			if !appExists {
+				notVisible()
+				return
+			}
+			js := []any{}
+			for _, key := range shown {
+				js = append(js, map[string]any{"type": "FILE", "file": map[string]string{"fileKey": key, "name": files[key].name}})
+			}
+			none := map[string]any{"js": []any{}, "css": []any{}}
+			reply(map[string]any{"scope": "ALL", "desktop": map[string]any{"js": js, "css": []any{}}, "mobile": none, "revision": strconv.Itoa(rev)})
 		case "PUT /k/v1/preview/app/acl.json", "PUT /k/v1/preview/record/acl.json", "PUT /k/v1/preview/field/acl.json":
 			kind := strings.Split(r.URL.Path, "/")[4]
 			stage := kind + "_acl"
@@ -232,7 +301,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 		case "POST /k/v1/preview/app/deploy.json":
 			if string(body["revert"]) == "true" {
 				reverts++
-				name, description, fields = liveName, liveDescription, liveFields
+				name, description, fields, scripts = liveName, liveDescription, liveFields, liveScripts
 				for k, v := range live {
 					preview[k] = v
 				}
@@ -263,7 +332,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			liveRevision = revision
 			liveName = name
 			liveDescription = description
-			liveFields = fields
+			liveFields, liveScripts = fields, scripts
 			for k, v := range preview {
 				live[k] = v
 			}
@@ -283,7 +352,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				if restoreDeployPolls >= 2 {
 					liveRevision = revision
 					liveName, liveDescription = name, description
-					liveFields = fields
+					liveFields, liveScripts = fields, scripts
 					for k, v := range preview {
 						live[k] = v
 					}
@@ -490,6 +559,7 @@ resource "kintone_app" "fixture" {
   {type="CHECK_BOX",code="tags",label="Tags",options=["a","b"]}
  ])
  managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])
+ desktop_js_json = jsonencode([{name="lib.js",content="var a = 1;"},{name="panel.js",content="// ${kintone_space.fixture.id}\nalert(a);"}])
  record_rights_json = jsonencode([{filterCond="category = \"one\"",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true}]}])
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code="operator"},accessibility="WRITE"}]}])
  pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
@@ -643,6 +713,10 @@ resource "kintone_app" "fixture" {
 			liveName = "Changed"
 			name = liveName
 			liveRevision++
+			// Somebody also replaced the panel and deployed it.
+			files["other"] = &mockFile{"panel.js", []byte("alert(2);")}
+			liveScripts = []string{liveScripts[0], "other"}
+			scripts = liveScripts
 			live["field"] = json.RawMessage(`[]`)
 			preview["field"] = live["field"]
 			liveRevision++
@@ -705,6 +779,9 @@ resource "kintone_app" "fixture" {
 			run(0, "apply", "-auto-approve")
 			run(0, "plan", "-detailed-exitcode")
 			mu.Lock()
+			if len(liveScripts) != 2 || string(files[liveScripts[1]].content) != "// 20\nalert(a);" {
+				t.Error("JavaScript not restored")
+			}
 			if string(preview["record"]) != string(originalPending) {
 				t.Error("pending ACL not restored")
 			}
@@ -743,6 +820,9 @@ resource "kintone_app" "fixture" {
 	if spaceCreates != 1 || appCreates != 1 || deploys != 1 || inserts != 1 || liveRevision+1 != revision || string(live["record"]) == string(preview["record"]) {
 		t.Error("managed lifecycle duplicated creation/deploy/roster or lost pending ACL")
 	}
+	if len(liveScripts) != 2 || files[liveScripts[0]].name != "lib.js" || string(files[liveScripts[1]].content) != "// 20\nalert(a);" {
+		t.Error("JavaScript is not live, or in another order")
+	}
 	if deleteManually {
 		appExists = false
 		deployed = false
@@ -771,4 +851,10 @@ resource "kintone_app" "fixture" {
 		t.Fatalf("cleanup mismatch: deletes=%d want %d", deletes, wantDeletes)
 	}
 }
+
+type mockFile struct {
+	name    string
+	content []byte
+}
+
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
