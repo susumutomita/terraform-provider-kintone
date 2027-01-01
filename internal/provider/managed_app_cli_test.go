@@ -27,6 +27,7 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		deleteManually, failDelete, failConfirm, foreign bool
 	}{
 		{name: "success"},
+		{name: "maintainer_synthetic_fixture"},
 		{name: "restore_deployed_and_roster"},
 		{name: "restore_pending_only"},
 		{name: "restore_unrelated_preview_refused"},
@@ -80,7 +81,8 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	var name, description, liveName, liveDescription string
 	fields, liveFields := json.RawMessage(`{}`), json.RawMessage(`{}`)
 	var records []map[string]struct{ Value json.RawMessage }
-	restore := strings.Contains(t.Name(), "/restore_")
+	maintainerFixture := strings.HasSuffix(t.Name(), "/maintainer_synthetic_fixture")
+	restore := strings.Contains(t.Name(), "/restore_") || maintainerFixture
 	var recordIDs, recordRevisions []string
 	var updates, recordDeletes, writes int
 	var unrelatedPending, movedApp, parentUnverified bool
@@ -486,7 +488,10 @@ resource "kintone_app" "fixture" {
 		config = strings.Replace(config, `managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])`, `managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}, {title={value="second"},category={value="two"},tags={value=["b"]}}])`, 1)
 		config = strings.Replace(config, `viewable=true,editable=true}]}])`, `viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true,deletable=true}]}])`, 1)
 	}
-	if strings.HasSuffix(t.Name(), "restore_enable_after_play") {
+	if maintainerFixture {
+		put("terraform.rc", maintainerCLIConfig(filepath.Dir(provider)))
+		put("main.tf.json", maintainerFixtureJSON(t, "operator", "10", "TC-PROVIDER-ACCEPT-SYNTHETIC"))
+	} else if strings.HasSuffix(t.Name(), "restore_enable_after_play") {
 		put("main.tf", []byte(strings.Replace(config, "restore_after_play = true", "restore_after_play = false", 1)))
 	} else {
 		put("main.tf", []byte(config))
@@ -617,6 +622,16 @@ resource "kintone_app" "fixture" {
 		mu.Unlock()
 		put("main.tf", []byte(config))
 		run(0, "apply", "-auto-approve")
+	}
+	if maintainerFixture {
+		run(0, "destroy", "-auto-approve")
+		run(0, "plan", "-destroy", "-detailed-exitcode")
+		mu.Lock()
+		defer mu.Unlock()
+		if space != nil || appExists || spaceCreates != 1 || appCreates != 1 || deploys != 1 || inserts != 1 || deletes != 1 {
+			t.Error("maintainer fixture lifecycle mismatch")
+		}
+		return
 	}
 	if restore {
 		mu.Lock()
