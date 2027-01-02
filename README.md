@@ -78,7 +78,7 @@ This is an unofficial community prototype, not a Cybozu product or an endorsed i
 
 Source code is available under the MIT license. Dependencies retain their respective licenses; see THIRD_PARTY_NOTICES.md. This repository does not distribute the Terraform CLI or vendored dependency source/binaries.
 
-No Terraform Registry release or signed binary distribution exists yet. `susumutomita/kintone` is the development source address. Before a release, add generated Registry documentation, signed release artifacts, supported platform verification and real-tenant acceptance tests. A future source-address change requires coordinated configuration and state migration; repository transfer alone does not migrate Registry consumers.
+The provider is not in the Terraform Registry. GitHub Releases hold unsigned Linux packages for a [local mirror](docs/release-packages.md). `susumutomita/kintone` is the development source address. Before a Registry release, add generated Registry documentation, signed artifacts and supported platform verification. A future source-address change requires coordinated configuration and state migration; repository transfer alone does not migrate Registry consumers.
 
 ## Pending settings and concurrency
 
