@@ -233,3 +233,10 @@ and deployment status as above. It does not automatically redeploy unknown
 changes. JavaScript is not part of this step. Mock tests and ordinary
 Terraform CLI acceptance test the local contract only; actual tenant
 revision increments, effective ACLs and visibility semantics remain unverified.
+
+## Maintainer-only real tenant acceptance
+
+See [the opt-in acceptance guide](docs/maintainer-acceptance.md). Normal
+tests use the same fixture on a synthetic loopback server; only an
+authorized maintainer may opt in to the real tenant test. No credentials
+or real tenant results are included in the repository.
