@@ -28,7 +28,13 @@ type APIError struct {
 	Code       string
 }
 
+// errorCode is the form of the codes kintone documents, such as GAIA_IQ03.
+var errorCode = regexp.MustCompile(`^[A-Z]{2,8}_[A-Z]{2}[0-9]{2}$`)
+
 func (e *APIError) Error() string {
+	if errorCode.MatchString(e.Code) {
+		return fmt.Sprintf("kintone API returned HTTP %d (%s)", e.StatusCode, e.Code)
+	}
 	return fmt.Sprintf("kintone API returned HTTP %d", e.StatusCode)
 }
 
@@ -92,33 +98,51 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		}
 		body = bytes.NewReader(b)
 	}
+	contentType := ""
+	if in != nil {
+		contentType = "application/json"
+	}
+	data, err := c.send(ctx, method, path, q, contentType, body)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return errors.New("invalid JSON API response")
+		}
+	}
+	return nil
+}
+
+// send returns the body of a successful response as it is.
+func (c *Client) send(ctx context.Context, method, path string, q url.Values, contentType string, body io.Reader) ([]byte, error) {
 	endpoint := c.baseURL + path
 	if len(q) > 0 {
 		endpoint += "?" + q.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return errors.New("could not construct API request")
+		return nil, errors.New("could not construct API request")
 	}
 	req.Header.Set("X-Cybozu-Authorization", c.auth)
 	req.Header.Set("Accept", "application/json")
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		return errors.New("kintone API transport failed (check connectivity, TLS, and timeout)")
+		return nil, errors.New("kintone API transport failed (check connectivity, TLS, and timeout)")
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return errors.New("could not read API response")
+		return nil, errors.New("could not read API response")
 	}
 	if len(data) > maxResponseBytes {
-		return errors.New("API response exceeds size limit")
+		return nil, errors.New("API response exceeds size limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var e struct {
@@ -128,14 +152,9 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		if !errorCodePattern.MatchString(e.Code) {
 			e.Code = ""
 		}
-		return &APIError{resp.StatusCode, e.Code}
+		return nil, &APIError{resp.StatusCode, e.Code}
 	}
-	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
-			return errors.New("invalid JSON API response")
-		}
-	}
-	return nil
+	return data, nil
 }
 func validID(id string) error {
 	if !idPattern.MatchString(id) {

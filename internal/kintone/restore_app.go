@@ -12,6 +12,9 @@ import (
 // RestorePlan describes only positively observed changes in a previously
 // initialized, explicitly disposable app. It has no HTTP or mutation effects.
 type RestorePlan struct {
+	// Revert discards every unpublished change first. It is set when the
+	// preview holds saved changes that the snapshots cannot account for.
+	Revert        bool
 	PreviewWrites []string
 	Deploy        bool
 	PendingWrite  bool
@@ -34,7 +37,7 @@ func otherSettings(a map[string]json.RawMessage) map[string]json.RawMessage {
 }
 func snapshotManagedDifference(a, b AppBaseline) int {
 	n := 0
-	if !sameRawMap(a.Settings, b.Settings) {
+	if !sameSettings(a.Settings, b.Settings) {
 		n++
 	}
 	if !equalACL("app", a.AppACL, b.AppACL) {
@@ -44,6 +47,9 @@ func snapshotManagedDifference(a, b AppBaseline) int {
 		n++
 	}
 	if !equalACL("field", a.FieldACL, b.FieldACL) {
+		n++
+	}
+	if !sameCustomization(a.Customize, b.Customize) {
 		n++
 	}
 	return n
@@ -60,34 +66,33 @@ func finalPreviewACL(s ManagedAppSpec) (json.RawMessage, json.RawMessage, json.R
 	return a, r, f
 }
 
-// PlanOwnedRestore is deliberately conservative about unrelated preview edits:
-// only the configured field shapes and known settings/ACL components may
-// differ. For any deployment, a preview revision delta must be explainable by
-// the visible known changes; multiple unexplained saves stop rather than
-// silently deploy unrelated preview settings. Preview-only correction never
-// publishes and may restore explicitly managed ACLs after multiple saves.
+// PlanOwnedRestore never publishes a change it did not plan. Unpublished
+// changes to fields or other settings, and before a deployment any saved
+// revision that the visible differences do not explain, are discarded with
+// Revert; the caller then plans again from the reverted preview. Deployed
+// field changes stop. Preview-only correction never publishes.
 func PlanOwnedRestore(ref OwnedApp, s ManagedAppSpec, live, preview AppBaseline) (RestorePlan, error) {
 	var plan RestorePlan
 	if err := ValidateRestoreSpec(s); err != nil {
 		return plan, err
 	}
-	if !matchFields(ref.Baseline.Fields, live.Fields, s.Fields) || !sameRawMap(live.Fields, preview.Fields) {
-		return plan, errors.New("unknown field changes; restoration refuses to alter or publish fields")
+	if !matchFields(ref.Baseline.Fields, live.Fields, s.Fields) {
+		return plan, errors.New("deployed field changes; restoration does not rewrite fields")
 	}
-	if !sameRawMap(otherSettings(live.Settings), otherSettings(preview.Settings)) {
-		return plan, errors.New("unrelated pending settings exist; no restoration")
+	if !sameRawMap(live.Fields, preview.Fields) || !sameSettings(otherSettings(live.Settings), otherSettings(preview.Settings)) {
+		return RestorePlan{Revert: true}, nil
 	}
 	// Already deployed unrelated settings are preserved, never overwritten.
 	wantSettings := settingsWithDesired(s, live.Settings)
 	a, r, f := desiredACLs(s)
-	plan.Deploy = !sameRawMap(live.Settings, wantSettings) || !equalACL("app", live.AppACL, a) || !equalACL("record", live.RecordACL, r) || !equalACL("field", live.FieldACL, f)
+	plan.Deploy = !sameSettings(live.Settings, wantSettings) || !equalACL("app", live.AppACL, a) || !equalACL("record", live.RecordACL, r) || !equalACL("field", live.FieldACL, f) || !sameCustomization(live.Customize, desiredCustomization(s.Scripts))
 	targetA, targetR, targetF := a, r, f
 	if !plan.Deploy {
 		// Live is already desired; directly restore the intended final preview.
 		// Do not publish a second deployment merely to fix a draft.
 		targetA, targetR, targetF = finalPreviewACL(s)
 	}
-	if !sameRawMap(preview.Settings, wantSettings) {
+	if !sameSettings(preview.Settings, wantSettings) {
 		plan.PreviewWrites = append(plan.PreviewWrites, "settings")
 	}
 	if !equalACL("app", preview.AppACL, targetA) {
@@ -98,6 +103,9 @@ func PlanOwnedRestore(ref OwnedApp, s ManagedAppSpec, live, preview AppBaseline)
 	}
 	if !equalACL("field", preview.FieldACL, targetF) {
 		plan.PreviewWrites = append(plan.PreviewWrites, "field")
+	}
+	if !sameCustomization(preview.Customize, desiredCustomization(s.Scripts)) {
+		plan.PreviewWrites = append(plan.PreviewWrites, "javascript")
 	}
 	if plan.Deploy && s.Pending != nil {
 		plan.PendingWrite = true
@@ -121,7 +129,7 @@ func PlanOwnedRestore(ref OwnedApp, s ManagedAppSpec, live, preview AppBaseline)
 	}
 	if plan.Deploy {
 		if delta != snapshotManagedDifference(live, preview) {
-			return plan, errors.New("unexplained preview revisions; inspect pending changes before restoration")
+			return RestorePlan{Revert: true}, nil
 		}
 	}
 	return plan, nil
@@ -134,19 +142,17 @@ func ValidateRestoreSpec(s ManagedAppSpec) error {
 	if err := ValidateManagedAppSpec(s); err != nil {
 		return err
 	}
-	if len(s.Records) == 0 {
-		return nil
-	}
-	if uniqueRosterKey(s) == "" {
+	if len(s.Records) > 0 && uniqueRosterKey(s) == "" {
 		return errors.New("roster restoration requires a unique text field on every record")
 	}
 	var appRights []struct {
 		Entity          Entity `json:"entity"`
+		RecordViewable  bool   `json:"recordViewable"`
 		RecordEditable  bool   `json:"recordEditable"`
 		RecordDeletable bool   `json:"recordDeletable"`
 	}
-	if json.Unmarshal(s.Rights, &appRights) != nil || len(appRights) == 0 || !appRights[0].RecordEditable || !appRights[0].RecordDeletable {
-		return errors.New("creator needs explicit record edit/delete rights for roster restoration")
+	if json.Unmarshal(s.Rights, &appRights) != nil || len(appRights) == 0 || !appRights[0].RecordViewable || !appRights[0].RecordEditable || !appRights[0].RecordDeletable {
+		return errors.New("creator needs explicit record view/edit/delete rights for roster restoration")
 	}
 	// If record ACLs are configured, every rule and the all-record fallback
 	// must keep the same direct provisioning user's access.
@@ -196,24 +202,31 @@ type RosterPlan struct {
 func (p RosterPlan) Changed() bool { return len(p.Updates)+len(p.Inserts)+len(p.DeleteIDs) != 0 }
 
 // PlanRosterRestore compares the uniquely keyed observed roster with the
-// desired records. Only exact, bounded IDs/revisions from the verified app
-// enter updates/deletes. Unknown or duplicate keys stop.
+// desired records; no desired records means an empty roster. Only exact,
+// bounded IDs/revisions from the verified app enter updates/deletes. Unknown
+// or duplicate keys stop. A row whose other unique value changed is deleted
+// and inserted again: as updates, two such rows could block each other.
 func PlanRosterRestore(s ManagedAppSpec, current []CurrentRosterRecord) (RosterPlan, error) {
 	var p RosterPlan
-	if len(s.Records) == 0 {
-		return p, nil
-	}
 	key := uniqueRosterKey(s)
-	if key == "" || len(current) > 100 {
+	if key == "" && len(s.Records) > 0 || len(current) > 100 {
 		return p, errors.New("roster identity or count is not safely bounded")
+	}
+	unique := map[string]bool{}
+	for _, f := range s.Fields {
+		unique[f.Code] = f.Unique
 	}
 	rows := map[string]CurrentRosterRecord{}
 	ids := map[string]bool{}
 	for _, r := range current {
-		var k string
-		v, ok := r.Values[key]
-		if !ok || json.Unmarshal(v.Value, &k) != nil || k == "" || validID(r.ID) != nil || !revisionPattern.MatchString(r.Revision) || ids[r.ID] {
+		if validID(r.ID) != nil || !revisionPattern.MatchString(r.Revision) || ids[r.ID] {
 			return p, errors.New("unverified current roster identity")
+		}
+		k := r.ID
+		if key != "" {
+			if v, ok := r.Values[key]; !ok || json.Unmarshal(v.Value, &k) != nil || k == "" {
+				return p, errors.New("unverified current roster identity")
+			}
 		}
 		if _, exists := rows[k]; exists {
 			return p, errors.New("duplicate current roster key")
@@ -231,8 +244,8 @@ func PlanRosterRestore(s ManagedAppSpec, current []CurrentRosterRecord) (RosterP
 			p.Inserts = append(p.Inserts, want)
 			continue
 		}
-		delete(rows, k)
 		changes := map[string]ManagedFieldValue{}
+		replace := false
 		for code, v := range want {
 			actual, ok := r.Values[code]
 			if !ok {
@@ -240,8 +253,14 @@ func PlanRosterRestore(s ManagedAppSpec, current []CurrentRosterRecord) (RosterP
 			}
 			if !sameJSON(actual.Value, v.Value) {
 				changes[code] = v
+				replace = replace || unique[code]
 			}
 		}
+		if replace {
+			p.Inserts = append(p.Inserts, want)
+			continue
+		}
+		delete(rows, k)
 		if len(changes) > 0 {
 			p.Updates = append(p.Updates, RosterUpdate{ID: r.ID, Revision: r.Revision, Record: changes})
 		}
@@ -258,9 +277,6 @@ func PlanRosterRestore(s ManagedAppSpec, current []CurrentRosterRecord) (RosterP
 	return p, nil
 }
 func (c *Client) readOwnedRoster(ctx context.Context, id string, s ManagedAppSpec) ([]CurrentRosterRecord, error) {
-	if len(s.Records) == 0 {
-		return nil, nil
-	}
 	var r struct {
 		Records []map[string]struct {
 			Type  string          `json:"type"`
@@ -312,7 +328,7 @@ func (d OwnedDrift) Labels() []string {
 	if d.Definition.Deploy {
 		labels = append(labels, "deployed_settings")
 	}
-	if len(d.Definition.PreviewWrites) > 0 || d.Definition.PendingWrite {
+	if d.Definition.Revert || len(d.Definition.PreviewWrites) > 0 || d.Definition.PendingWrite {
 		labels = append(labels, "preview_settings")
 	}
 	if d.Roster.Changed() {
@@ -368,24 +384,13 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		return err
 	}
 	id := ref.AppID
-	status := ""
-	if prior.Stage == "restore_deploy_submitting" {
+	resuming := prior.Stage == "restore_deploy_submitting"
+	if resuming {
 		if prior.AppID != id || !revisionPattern.MatchString(prior.Revision) {
 			return errors.New("invalid recorded deployment checkpoint")
 		}
-		var err error
-		status, err = c.deployStatus(ctx, id)
-		if err != nil {
+		if err := c.waitDeploymentIdle(ctx, id); err != nil {
 			return err
-		}
-		if status == "PROCESSING" {
-			if err = c.waitOwnedDeployment(ctx, id); err != nil {
-				return err
-			}
-			status = "SUCCESS"
-		}
-		if status != "SUCCESS" && status != "FAIL" && status != "CANCEL" {
-			return errors.New("previous restoration deployment outcome unknown; no repeat submission")
 		}
 	}
 	live, err := c.readAppSnapshot(ctx, id, false)
@@ -397,30 +402,32 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		return err
 	}
 	var plan RestorePlan
-	if status != "" {
+	if resuming {
 		a, r, f := desiredACLs(s)
 		matches := func(x AppBaseline) bool {
-			return x.Revision == prior.Revision && sameRawMap(x.Settings, settingsWithDesired(s, live.Settings)) && matchFields(ref.Baseline.Fields, x.Fields, s.Fields) && equalACL("app", x.AppACL, a) && equalACL("record", x.RecordACL, r) && equalACL("field", x.FieldACL, f)
+			return x.Revision == prior.Revision && sameSettings(x.Settings, settingsWithDesired(s, live.Settings)) && matchFields(ref.Baseline.Fields, x.Fields, s.Fields) && equalACL("app", x.AppACL, a) && equalACL("record", x.RecordACL, r) && equalACL("field", x.FieldACL, f) && sameCustomization(x.Customize, desiredCustomization(s.Scripts))
 		}
-		if !matches(preview) {
-			return errors.New("recorded deployment preview differs; no repeat submission")
+		// Submitting the recorded revision again is safe only while the preview
+		// is exactly what was submitted and the live app is still behind it.
+		if resuming = matches(preview); resuming {
+			plan = RestorePlan{Deploy: !matches(live), PendingWrite: s.Pending != nil}
 		}
-		switch status {
-		case "SUCCESS":
-			if !matches(live) {
-				return errors.New("recorded deployment success not confirmed by matching live revision")
-			}
-		case "FAIL", "CANCEL":
-			if !sameRawMap(otherSettings(live.Settings), otherSettings(preview.Settings)) || !sameRawMap(live.Fields, preview.Fields) {
-				return errors.New("unrelated changes after failed deployment")
-			}
-			plan.Deploy = true
-		}
-		plan.PendingWrite = s.Pending != nil
-	} else {
+	}
+	if !resuming {
 		plan, err = PlanOwnedRestore(ref, s, live, preview)
 		if err != nil {
 			return err
+		}
+		if plan.Revert {
+			if preview, err = c.revertPreview(ctx, id, preview.Revision, live); err != nil {
+				return err
+			}
+			// The preview now equals the live app, whatever its revision is.
+			clean := preview
+			clean.Revision = live.Revision
+			if plan, err = PlanOwnedRestore(ref, s, live, clean); err != nil {
+				return err
+			}
 		}
 	}
 	p := ManagedProgress{AppID: id, Revision: preview.Revision, RecordIDs: []string{}}
@@ -448,6 +455,8 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 			rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/record/acl.json", id, p.Revision, "rights", r)
 		case "field":
 			rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/field/acl.json", id, p.Revision, "rights", f)
+		case "javascript":
+			rev, err = c.writeScripts(ctx, id, p.Revision, s.Scripts)
 		default:
 			return errors.New("unknown restore stage")
 		}
@@ -472,7 +481,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		}
 		want := settingsWithDesired(s, live.Settings)
 		wa, wr, wf := desiredACLs(s)
-		if observed.Revision != p.Revision || !sameRawMap(observed.Settings, want) || !matchFields(ref.Baseline.Fields, observed.Fields, s.Fields) || !equalACL("app", observed.AppACL, wa) || !equalACL("record", observed.RecordACL, wr) || !equalACL("field", observed.FieldACL, wf) {
+		if observed.Revision != p.Revision || !sameSettings(observed.Settings, want) || !matchFields(ref.Baseline.Fields, observed.Fields, s.Fields) || !equalACL("app", observed.AppACL, wa) || !equalACL("record", observed.RecordACL, wr) || !equalACL("field", observed.FieldACL, wf) || !sameCustomization(observed.Customize, desiredCustomization(s.Scripts)) {
 			return errors.New("restoration preview readback differs; no deploy")
 		}
 		if err = save("restore_deploy_submitting"); err != nil {
@@ -493,7 +502,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		return err
 	}
 	wa, wr, wf := desiredACLs(s)
-	if !equalACL("app", live.AppACL, wa) || !equalACL("record", live.RecordACL, wr) || !equalACL("field", live.FieldACL, wf) || !sameRawMap(live.Settings, settingsWithDesired(s, live.Settings)) {
+	if !equalACL("app", live.AppACL, wa) || !equalACL("record", live.RecordACL, wr) || !equalACL("field", live.FieldACL, wf) || !sameCustomization(live.Customize, desiredCustomization(s.Scripts)) || !sameSettings(live.Settings, settingsWithDesired(s, live.Settings)) {
 		return errors.New("live restoration not confirmed")
 	}
 	if err = c.VerifyManagedApp(ctx, id, ref.Space); err != nil {
@@ -532,7 +541,7 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 		}
 		// Exact final draft comparison prevents overwriting other pending edits.
 		finalA, finalR, finalF := finalPreviewACL(s)
-		if !sameRawMap(snap.Settings, settingsWithDesired(s, snap.Settings)) || !matchFields(ref.Baseline.Fields, snap.Fields, s.Fields) || !equalACL("app", snap.AppACL, finalA) || (s.Pending.Kind != "record" && !equalACL("record", snap.RecordACL, finalR)) || (s.Pending.Kind != "field" && !equalACL("field", snap.FieldACL, finalF)) {
+		if !sameSettings(snap.Settings, settingsWithDesired(s, snap.Settings)) || !matchFields(ref.Baseline.Fields, snap.Fields, s.Fields) || !equalACL("app", snap.AppACL, finalA) || !sameCustomization(snap.Customize, desiredCustomization(s.Scripts)) || (s.Pending.Kind != "record" && !equalACL("record", snap.RecordACL, finalR)) || (s.Pending.Kind != "field" && !equalACL("field", snap.FieldACL, finalF)) {
 			return errors.New("unknown preview edit before pending restoration")
 		}
 		normalized, e := NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)
@@ -559,7 +568,36 @@ func (c *Client) RestoreOwnedApp(ctx context.Context, ref OwnedApp, s ManagedApp
 	return save("complete")
 }
 
+// revertPreview discards every unpublished change of a verified owned app and
+// returns the preview once it is read back as equal to the live app.
+func (c *Client) revertPreview(ctx context.Context, id, revision string, live AppBaseline) (AppBaseline, error) {
+	if err := c.do(ctx, "POST", "/k/v1/preview/app/deploy.json", nil, map[string]any{"apps": []map[string]string{{"app": id, "revision": revision}}, "revert": true}, nil); err != nil {
+		return AppBaseline{}, err
+	}
+	if err := c.waitDeploymentIdle(ctx, id); err != nil {
+		return AppBaseline{}, err
+	}
+	preview, err := c.readAppSnapshot(ctx, id, true)
+	if err != nil {
+		return AppBaseline{}, err
+	}
+	if !sameRawMap(live.Fields, preview.Fields) || snapshotManagedDifference(live, preview) != 0 {
+		return AppBaseline{}, errors.New("discarding unpublished changes was not confirmed; nothing was published")
+	}
+	return preview, nil
+}
+
+// Rows are removed before others are written, so that the unique values they
+// hold are free. An interrupted run is completed by the next plan.
 func (c *Client) applyRosterPlan(ctx context.Context, ref OwnedApp, p RosterPlan) error {
+	if len(p.DeleteIDs) > 0 {
+		if err := c.VerifyManagedApp(ctx, ref.AppID, ref.Space); err != nil {
+			return err
+		}
+		if err := c.request(ctx, "DELETE", "/k/v1/records.json", nil, map[string]any{"app": ref.AppID, "ids": p.DeleteIDs, "revisions": p.DeleteRevisions}, nil); err != nil {
+			return err
+		}
+	}
 	if len(p.Updates) > 0 {
 		if err := c.VerifyManagedApp(ctx, ref.AppID, ref.Space); err != nil {
 			return err
@@ -587,14 +625,6 @@ func (c *Client) applyRosterPlan(ctx context.Context, ref OwnedApp, p RosterPlan
 			return err
 		}
 		if _, err := c.addManagedRecords(ctx, ref.AppID, p.Inserts); err != nil {
-			return err
-		}
-	}
-	if len(p.DeleteIDs) > 0 {
-		if err := c.VerifyManagedApp(ctx, ref.AppID, ref.Space); err != nil {
-			return err
-		}
-		if err := c.request(ctx, "DELETE", "/k/v1/records.json", nil, map[string]any{"app": ref.AppID, "ids": p.DeleteIDs, "revisions": p.DeleteRevisions}, nil); err != nil {
 			return err
 		}
 	}

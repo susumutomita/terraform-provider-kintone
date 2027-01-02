@@ -30,8 +30,8 @@ func TestRestorePlanDeployedAndPending(t *testing.T) {
 		t.Fatalf("plan=%+v err=%v", plan, err)
 	}
 	preview.Revision = "22"
-	if _, e := PlanOwnedRestore(OwnedApp{Baseline: b}, s, live, preview); e == nil {
-		t.Fatal("unexplained deploy revision accepted")
+	if p, e := PlanOwnedRestore(OwnedApp{Baseline: b}, s, live, preview); e != nil || !reflect.DeepEqual(p, RestorePlan{Revert: true}) {
+		t.Fatalf("unexplained draft must be discarded before a deployment: %+v %v", p, e)
 	}
 }
 func TestRestorePlanDraftOnlyNeverDeploys(t *testing.T) {
@@ -47,8 +47,13 @@ func TestRestorePlanDraftOnlyNeverDeploys(t *testing.T) {
 	}
 	preview.Settings = cloneRawMap(preview.Settings)
 	preview.Settings["theme"] = json.RawMessage(`"RED"`)
-	if _, e := PlanOwnedRestore(OwnedApp{Baseline: b}, s, live, preview); e == nil {
-		t.Fatal("unrelated preview setting accepted")
+	if p, e := PlanOwnedRestore(OwnedApp{Baseline: b}, s, live, preview); e != nil || !reflect.DeepEqual(p, RestorePlan{Revert: true}) {
+		t.Fatalf("unrelated draft must be discarded: %+v %v", p, e)
+	}
+	live.Fields = cloneRawMap(live.Fields)
+	live.Fields["added"] = json.RawMessage(`{"type":"NUMBER"}`)
+	if _, e := PlanOwnedRestore(OwnedApp{Baseline: b}, s, live, live); e == nil {
+		t.Fatal("deployed field change accepted")
 	}
 }
 func TestPlanRosterRestoreExactRevision(t *testing.T) {
@@ -74,5 +79,31 @@ func TestRestoreRequiresExplicitRosterPermissions(t *testing.T) {
 	s = restorationFixture()
 	if e := ValidateRestoreSpec(s); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func value(v string) ManagedFieldValue { return ManagedFieldValue{Value: json.RawMessage(v)} }
+
+// An emptied list is a declared roster too: every row goes.
+func TestPlanRosterRestoreEmptyTarget(t *testing.T) {
+	s := restorationFixture()
+	s.Records = []map[string]ManagedFieldValue{}
+	p, e := PlanRosterRestore(s, []CurrentRosterRecord{{ID: "11", Revision: "4", Values: map[string]ManagedFieldValue{"title": value(`""`)}}})
+	if e != nil || !reflect.DeepEqual(p, RosterPlan{DeleteIDs: []string{"11"}, DeleteRevisions: []string{"4"}}) {
+		t.Fatalf("plan=%+v err=%v", p, e)
+	}
+}
+
+// Two rows that swapped their second unique value block each other as updates.
+func TestPlanRosterRestoreReleasesUniqueValues(t *testing.T) {
+	s := restorationFixture()
+	s.Fields = append(s.Fields, FormField{Type: "SINGLE_LINE_TEXT", Code: "badge", Label: "Badge", Unique: true})
+	s.Records[0]["badge"], s.Records[1]["badge"] = value(`"A"`), value(`"B"`)
+	row := func(id, title, kind, tags, badge string) CurrentRosterRecord {
+		return CurrentRosterRecord{ID: id, Revision: "2", Values: map[string]ManagedFieldValue{"title": value(title), "kind": value(kind), "tags": value(tags), "badge": value(badge)}}
+	}
+	p, e := PlanRosterRestore(s, []CurrentRosterRecord{row("1", `"sample"`, `"one"`, `["a"]`, `"B"`), row("2", `"second"`, `"two"`, `[]`, `"A"`)})
+	if e != nil || len(p.Updates) != 0 || len(p.Inserts) != 2 || !reflect.DeepEqual(p.DeleteIDs, []string{"1", "2"}) {
+		t.Fatalf("plan=%+v err=%v", p, e)
 	}
 }

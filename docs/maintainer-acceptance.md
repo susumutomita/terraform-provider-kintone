@@ -13,9 +13,9 @@ text/choice/checkbox fields and all three access lists, deploys once, seeds
 one synthetic record, and saves a pending record ACL last. It checks ordinary
 plan exit 0; destroys only via the provider's positively verified owning
 space, and checks an ordinary destroy-plan exit 0. The provider must verify
-the acknowledged removal of the space and known app. JavaScript and
-participant-driven UI mutations are intentionally not part of this acceptance
-yet. No real tenant result is claimed until a maintainer runs it.
+the acknowledged removal of the space and known app. It also adds one JavaScript file, so
+the provisioning user must be a kintone administrator. Participant-driven UI
+mutations are intentionally not part of this acceptance yet. A maintainer ran it successfully on 2027-01-02.
 
 ## Maintainer prerequisites
 

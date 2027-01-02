@@ -95,10 +95,11 @@ func TestTerraformMaintainerAcceptance(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, terraform, args...)
 		cmd.Dir = dir
-		// Do not forward unrelated credentials, CLI overrides, proxy
-		// settings or debug logging options. The provider needs only its
-		// three documented credential variables and ordinary process basics.
-		for _, key := range []string{"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "KINTONE_BASE_URL", "KINTONE_USERNAME", "KINTONE_PASSWORD"} {
+		// Do not forward unrelated credentials, CLI overrides or debug
+		// logging options. The provider needs only its three documented
+		// credential variables, ordinary process basics and, where the
+		// network has one, the HTTPS proxy.
+		for _, key := range []string{"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "NO_PROXY", "KINTONE_BASE_URL", "KINTONE_USERNAME", "KINTONE_PASSWORD"} {
 			if value, ok := os.LookupEnv(key); ok {
 				cmd.Env = append(cmd.Env, key+"="+value)
 			}
@@ -176,9 +177,10 @@ func maintainerFixtureJSON(t testing.TB, username, template, name string) []byte
 			"rights":               []any{map[string]any{"entity_type": "USER", "entity_code": esc(username), "include_subs": false, "app_editable": true, "record_viewable": true, "record_addable": true, "record_editable": true, "record_deletable": true, "record_importable": false, "record_exportable": false}},
 			"managed_fields_json":  j([]any{map[string]any{"type": "SINGLE_LINE_TEXT", "code": "title", "label": "Title", "unique": true, "required": true}, map[string]any{"type": "DROP_DOWN", "code": "category", "label": "Category", "options": []string{"one", "two"}}, map[string]any{"type": "CHECK_BOX", "code": "tags", "label": "Tags", "options": []string{"a", "b"}}}),
 			"managed_records_json": j([]any{map[string]any{"title": map[string]any{"value": "sample"}, "category": map[string]any{"value": "one"}, "tags": map[string]any{"value": []string{"a"}}}}),
-			"record_rights_json":   j([]any{acl("category = \"one\""), acl("")}),
+			"record_rights_json":   j([]any{acl("category in (\"one\")"), acl("")}),
 			"field_rights_json":    j([]any{map[string]any{"code": "title", "entities": []any{map[string]any{"entity": grant, "accessibility": "WRITE"}}}}),
-			"pending_acl_json":     j(map[string]any{"kind": "record", "rights": []any{acl("category = \"two\""), acl("")}}),
+			"desktop_js_json":      j([]any{map[string]any{"name": "panel.js", "content": "/* synthetic */"}}),
+			"pending_acl_json":     j(map[string]any{"kind": "record", "rights": []any{acl("category in (\"two\")"), acl("")}}),
 		}},
 	}}
 	raw, err := json.MarshalIndent(cfg, "", "  ")

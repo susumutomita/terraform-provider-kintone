@@ -21,6 +21,7 @@ type AppBaseline struct {
 	AppACL    json.RawMessage            `json:"app_acl"`
 	RecordACL json.RawMessage            `json:"record_acl"`
 	FieldACL  json.RawMessage            `json:"field_acl"`
+	Customize Customization              `json:"customization"`
 }
 type OwnedApp struct {
 	Space    ManagedSpace `json:"space"`
@@ -108,6 +109,14 @@ func (c *Client) readAppSnapshot(ctx context.Context, id string, preview bool) (
 		}
 		*item.dst = r.Rights
 	}
+	customize, rev2, err := c.readCustomization(ctx, id, preview)
+	if err != nil {
+		return b, err
+	}
+	if rev2 != b.Revision {
+		return b, errors.New("customization snapshot revision differs")
+	}
+	b.Customize = customize
 	// Catch interleaved edits across the separate GETs.
 	end, err := c.settings(ctx, id, preview)
 	if err != nil {
@@ -137,6 +146,23 @@ func sameRawMap(a, b map[string]json.RawMessage) bool {
 	}
 	return true
 }
+
+// sameSettings leaves out which field is the record title while kintone picks
+// it: that follows from the form and changes when a field is added.
+func sameSettings(a, b map[string]json.RawMessage) bool {
+	return sameRawMap(withoutAutoTitle(a), withoutAutoTitle(b))
+}
+func withoutAutoTitle(settings map[string]json.RawMessage) map[string]json.RawMessage {
+	var title struct {
+		Mode string `json:"selectionMode"`
+	}
+	if json.Unmarshal(settings["titleField"], &title) != nil || title.Mode != "AUTO" {
+		return settings
+	}
+	out := cloneRawMap(settings)
+	out["titleField"] = canonicalValue(title)
+	return out
+}
 func cloneRawMap(a map[string]json.RawMessage) map[string]json.RawMessage {
 	out := map[string]json.RawMessage{}
 	for k, v := range a {
@@ -152,7 +178,7 @@ func expectedSettings(base AppBaseline, s ManagedAppSpec) map[string]json.RawMes
 }
 func equalACL(kind string, a, b json.RawMessage) bool {
 	if kind == "app" {
-		return equalAppRights(a, b)
+		return EqualAppRights(a, b)
 	}
 	x, e := NormalizeManagedACL(kind, a)
 	y, e2 := NormalizeManagedACL(kind, b)
@@ -181,7 +207,7 @@ func InitialMutationPlan(base AppBaseline, s ManagedAppSpec) ([]string, error) {
 		}
 		steps = append(steps, "fields_added")
 	}
-	if !sameRawMap(base.Settings, expectedSettings(base, s)) {
+	if !sameSettings(base.Settings, expectedSettings(base, s)) {
 		steps = append(steps, "settings_saved")
 	}
 	if !equalACL("app", base.AppACL, s.Rights) {
@@ -192,6 +218,9 @@ func InitialMutationPlan(base AppBaseline, s ManagedAppSpec) ([]string, error) {
 	}
 	if !equalACL("field", base.FieldACL, canonicalValue(s.FieldRights)) {
 		steps = append(steps, "field_acl_saved")
+	}
+	if !sameCustomization(base.Customize, desiredCustomization(s.Scripts)) {
+		steps = append(steps, "javascript_saved")
 	}
 	return steps, nil
 }
@@ -215,7 +244,7 @@ func matchConfiguredField(raw json.RawMessage, f FormField) bool {
 			Index numberString `json:"index"`
 		} `json:"options"`
 	}
-	if json.Unmarshal(raw, &v) != nil || v.Type != f.Type || v.Code != f.Code || v.Label != f.Label || v.Required == nil || *v.Required != f.Required {
+	if json.Unmarshal(raw, &v) != nil || v.Type != f.Type || v.Code != f.Code || v.Label != f.Label || !requiredMatches(v.Required, f) {
 		return false
 	}
 	if f.Type == "SINGLE_LINE_TEXT" {
@@ -282,7 +311,7 @@ func MatchInitialPrefix(base, got AppBaseline, s ManagedAppSpec, steps []string,
 	if applied["settings_saved"] {
 		settings = expectedSettings(base, s)
 	}
-	if !sameRawMap(settings, got.Settings) {
+	if !sameSettings(settings, got.Settings) {
 		return 0, errors.New("preview settings differ from initialization prefix")
 	}
 	a, r, f := base.AppACL, base.RecordACL, base.FieldACL
@@ -304,6 +333,13 @@ func MatchInitialPrefix(base, got AppBaseline, s ManagedAppSpec, steps []string,
 	}
 	if !equalACL("app", a, got.AppACL) || !equalACL("record", r, got.RecordACL) || !equalACL("field", f, got.FieldACL) {
 		return 0, errors.New("preview ACLs differ from initialization prefix")
+	}
+	customize := base.Customize
+	if applied["javascript_saved"] {
+		customize = desiredCustomization(s.Scripts)
+	}
+	if !sameCustomization(customize, got.Customize) {
+		return 0, errors.New("preview JavaScript differs from initialization prefix")
 	}
 	return n, nil
 }
@@ -333,19 +369,16 @@ func (c *Client) deployStatus(ctx context.Context, id string) (string, error) {
 	}
 	return "", errors.New("unrecognized deployment status")
 }
-func (c *Client) waitOwnedDeployment(ctx context.Context, id string) error {
+
+// waitDeploymentIdle returns once no deployment of the app is running. What the
+// finished one achieved is read from the app itself, not from this status.
+func (c *Client) waitDeploymentIdle(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.deployTimeout)
 	defer cancel()
 	for {
 		status, err := c.deployStatus(ctx, id)
-		if err != nil {
+		if err != nil || status != "PROCESSING" {
 			return err
-		}
-		if status == "SUCCESS" {
-			return nil
-		}
-		if status != "PROCESSING" {
-			return errors.New("deployment completion not confirmed")
 		}
 		timer := time.NewTimer(c.pollInterval)
 		select {
@@ -432,7 +465,6 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 		if e != nil {
 			return e
 		}
-		entryPrefix := n
 		for _, step := range steps[n:] {
 			var rev string
 			switch step {
@@ -446,6 +478,8 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 				rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/record/acl.json", id, p.Revision, "rights", s.RecordRights)
 			case "field_acl_saved":
 				rev, err = c.writeRevision(ctx, "PUT", "/k/v1/preview/field/acl.json", id, p.Revision, "rights", s.FieldRights)
+			case "javascript_saved":
+				rev, err = c.writeScripts(ctx, id, p.Revision, s.Scripts)
 			default:
 				return errors.New("unknown initialization step")
 			}
@@ -470,36 +504,21 @@ func (c *Client) EnsureOwnedApp(ctx context.Context, ref OwnedApp, s ManagedAppS
 				return err
 			}
 		}
-		status, err := c.deployStatus(ctx, id)
-		if err != nil {
+		// An earlier run may have submitted the deployment and lost the answer.
+		if err = c.waitDeploymentIdle(ctx, id); err != nil {
 			return err
 		}
-		switch status {
-		case "PROCESSING", "SUCCESS":
-			// A prior deploy may have succeeded even if the response was lost.
-			if err = c.waitOwnedDeployment(ctx, id); err != nil {
-				return err
-			}
-		case "FAIL", "CANCEL":
+		if _, err = c.settings(ctx, id, false); structuredNotVisible(err) {
+			// Nothing is running and the app is not live. The preview was just
+			// read back as exactly the initial plan, and the request names its
+			// revision, so submitting again cannot publish anything else.
 			if err = save("deployment_submitting"); err != nil {
 				return err
 			}
-			if err = c.deployAtRevision(ctx, id, p.Revision); err != nil {
-				return err
-			}
-		case "":
-			// Missing status is accepted for the original, positively observed
-			// initialization only. A fully configured retry with no status is
-			// ambiguous and must not submit another deployment.
-			if entryPrefix == len(steps) {
-				return errors.New("deployment submission cannot be established; inspect before retry")
-			}
-			if err = save("deployment_submitting"); err != nil {
-				return err
-			}
-			if err = c.deployAtRevision(ctx, id, p.Revision); err != nil {
-				return err
-			}
+			err = c.deployAtRevision(ctx, id, p.Revision)
+		}
+		if err != nil {
+			return err
 		}
 		if err = c.VerifyManagedApp(ctx, id, s.Space); err != nil {
 			return err

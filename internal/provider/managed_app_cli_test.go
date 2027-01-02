@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,21 +31,24 @@ func TestTerraformManagedAppCLI(t *testing.T) {
 		{name: "maintainer_synthetic_fixture"},
 		{name: "restore_deployed_and_roster"},
 		{name: "restore_pending_only"},
-		{name: "restore_unrelated_preview_refused"},
+		{name: "restore_unrelated_preview_discarded"},
+		{name: "restore_deployed_with_saved_draft"},
 		{name: "restore_moved_app_refused"},
 		{name: "restore_app_deleted_first"},
 		{name: "restore_parent_unverified"},
 		{name: "restore_deploy_processing"},
-		{name: "restore_deploy_unknown"},
+		{name: "restore_deploy_lost"},
 		{name: "restore_enable_after_play"},
 		{name: "owned_private_change_refused"},
 		{name: "owned_delete_opt_out"},
 		{name: "field_failure", fail: "fields", after: true},
 		{name: "settings_failure", fail: "settings", after: true},
+		{name: "javascript_failure", fail: "javascript", after: true},
+		{name: "javascript_upload_rejected", fail: "upload"},
 		{name: "app_acl_failure", fail: "app_acl", after: true},
 		{name: "record_acl_failure", fail: "record_acl", after: true},
 		{name: "field_acl_rejected", fail: "field_acl", after: false},
-		{name: "field_acl_unknown_deploy_status", fail: "field_acl", after: true},
+		{name: "field_acl_response_lost", fail: "field_acl", after: true},
 		{name: "field_acl_lost_confirmed_cancel", fail: "field_acl_confirmed", after: true},
 		{name: "deploy_rejected", fail: "deploy", after: false},
 		{name: "deploy_response_lost", fail: "deploy", after: true},
@@ -86,7 +90,9 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 	var recordIDs, recordRevisions []string
 	var updates, recordDeletes, writes int
 	var unrelatedPending, movedApp, parentUnverified bool
-	var restoreDeployPolls int
+	var restoreDeployPolls, reverts int
+	files := map[string]*mockFile{}
+	var scripts, liveScripts []string
 	preview, live := map[string]json.RawMessage{"app": json.RawMessage(`[]`), "record": json.RawMessage(`[]`), "field": json.RawMessage(`[]`)}, map[string]json.RawMessage{}
 	deploymentStatus := ""
 	const password = "SYNTHETIC_MANAGED_TEST_MARKER"
@@ -118,6 +124,31 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			return
 		}
 		var body map[string]json.RawMessage
+		if r.URL.Path == "/k/v1/file.json" {
+			if r.Method == "GET" {
+				key := r.URL.Query().Get("fileKey")
+				if files[key] == nil {
+					notVisible()
+					return
+				}
+				_, _ = w.Write(files[key].content)
+				return
+			}
+			if fail("upload", false) {
+				return
+			}
+			f, header, err := r.FormFile("file")
+			if err != nil {
+				t.Error("invalid upload")
+				w.WriteHeader(400)
+				return
+			}
+			content, _ := io.ReadAll(f)
+			key := "upload-" + strconv.Itoa(len(files))
+			files[key] = &mockFile{header.Filename, content}
+			reply(map[string]string{"fileKey": key})
+			return
+		}
 		if r.Method != "GET" {
 			if json.NewDecoder(r.Body).Decode(&body) != nil {
 				t.Error("invalid request")
@@ -217,6 +248,45 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			_ = json.Unmarshal(body["name"], &name)
 			_ = json.Unmarshal(body["description"], &description)
 			next("settings")
+		case "PUT /k/v1/preview/app/customize.json":
+			if fail("javascript", false) {
+				return
+			}
+			var side struct {
+				JS []struct {
+					File struct{ FileKey string }
+				}
+			}
+			if string(body["scope"]) != `"ALL"` || json.Unmarshal(body["desktop"], &side) != nil {
+				t.Error("invalid customization")
+			}
+			scripts = nil
+			for _, f := range side.JS {
+				// kintone hands out another key for an attached file.
+				attached := "attached-" + strconv.Itoa(len(files))
+				files[attached] = files[f.File.FileKey]
+				scripts = append(scripts, attached)
+			}
+			next("javascript")
+		case "GET /k/v1/app/customize.json", "GET /k/v1/preview/app/customize.json":
+			shown, rev := scripts, revision
+			if r.URL.Path == "/k/v1/app/customize.json" {
+				shown, rev = liveScripts, liveRevision
+				if !deployed {
+					notVisible()
+					return
+				}
+			}
+			if !appExists {
+				notVisible()
+				return
+			}
+			js := []any{}
+			for _, key := range shown {
+				js = append(js, map[string]any{"type": "FILE", "file": map[string]string{"fileKey": key, "name": files[key].name}})
+			}
+			none := map[string]any{"js": []any{}, "css": []any{}}
+			reply(map[string]any{"scope": "ALL", "desktop": map[string]any{"js": js, "css": []any{}}, "mobile": none, "revision": strconv.Itoa(rev)})
 		case "PUT /k/v1/preview/app/acl.json", "PUT /k/v1/preview/record/acl.json", "PUT /k/v1/preview/field/acl.json":
 			kind := strings.Split(r.URL.Path, "/")[4]
 			stage := kind + "_acl"
@@ -226,9 +296,26 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			if fail(stage, false) {
 				return
 			}
+			if strings.Contains(string(body["rights"]), `category = `) {
+				// A drop-down takes only "in" and "not in" in a condition.
+				w.WriteHeader(400)
+				reply(map[string]string{"code": "GAIA_IQ03"})
+				return
+			}
 			preview[kind] = body["rights"]
 			next(stage)
 		case "POST /k/v1/preview/app/deploy.json":
+			if string(body["revert"]) == "true" {
+				reverts++
+				name, description, fields, scripts = liveName, liveDescription, liveFields, liveScripts
+				for k, v := range live {
+					preview[k] = v
+				}
+				unrelatedPending = false
+				revision = liveRevision
+				reply(map[string]any{})
+				return
+			}
 			if failure == "deploy" && !after && !failed {
 				deploymentStatus = "FAIL"
 				if fail("deploy", false) {
@@ -236,7 +323,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				}
 			}
 			deploys++
-			if deploys == 2 && (strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_unknown")) {
+			if deploys == 2 && (strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_lost")) {
 				deploymentStatus = ""
 				if strings.HasSuffix(t.Name(), "restore_deploy_processing") {
 					deploymentStatus = "PROCESSING"
@@ -251,7 +338,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			liveRevision = revision
 			liveName = name
 			liveDescription = description
-			liveFields = fields
+			liveFields, liveScripts = fields, scripts
 			for k, v := range preview {
 				live[k] = v
 			}
@@ -271,7 +358,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				if restoreDeployPolls >= 2 {
 					liveRevision = revision
 					liveName, liveDescription = name, description
-					liveFields = fields
+					liveFields, liveScripts = fields, scripts
 					for k, v := range preview {
 						live[k] = v
 					}
@@ -297,13 +384,13 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				notVisible()
 				return
 			}
-			reply(map[string]string{"name": liveName, "description": liveDescription, "revision": strconv.Itoa(liveRevision)})
+			reply(map[string]any{"name": liveName, "description": liveDescription, "titleField": mockTitleField(liveFields), "revision": strconv.Itoa(liveRevision)})
 		case "GET /k/v1/preview/app/settings.json":
 			if !appExists {
 				notVisible()
 				return
 			}
-			settings := map[string]string{"name": name, "description": description, "revision": strconv.Itoa(revision)}
+			settings := map[string]any{"name": name, "description": description, "titleField": mockTitleField(fields), "revision": strconv.Itoa(revision)}
 			if unrelatedPending {
 				settings["theme"] = "changed"
 			}
@@ -313,13 +400,15 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				notVisible()
 				return
 			}
-			reply(map[string]any{"rights": live[strings.Split(r.URL.Path, "/")[3]], "revision": strconv.Itoa(liveRevision)})
+			kind := strings.Split(r.URL.Path, "/")[3]
+			reply(map[string]any{"rights": mockWithEveryone(t, kind, live[kind]), "revision": strconv.Itoa(liveRevision)})
 		case "GET /k/v1/preview/app/acl.json", "GET /k/v1/preview/record/acl.json", "GET /k/v1/preview/field/acl.json":
 			if !appExists {
 				notVisible()
 				return
 			}
-			reply(map[string]any{"rights": preview[strings.Split(r.URL.Path, "/")[4]], "revision": strconv.Itoa(revision)})
+			kind := strings.Split(r.URL.Path, "/")[4]
+			reply(map[string]any{"rights": mockWithEveryone(t, kind, preview[kind]), "revision": strconv.Itoa(revision)})
 		case "GET /k/v1/preview/app/form/fields.json":
 			if !appExists {
 				notVisible()
@@ -478,9 +567,10 @@ resource "kintone_app" "fixture" {
   {type="CHECK_BOX",code="tags",label="Tags",options=["a","b"]}
  ])
  managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])
- record_rights_json = jsonencode([{filterCond="category = \"one\"",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true}]}])
+ desktop_js_json = jsonencode([{name="lib.js",content="var a = 1;"},{name="panel.js",content="// ${kintone_space.fixture.id}\nalert(a);"}])
+ record_rights_json = jsonencode([{filterCond="category in (\"one\")",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true}]}])
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code="operator"},accessibility="WRITE"}]}])
- pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
+ pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category in (\"two\")",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
 }
 `
 	if restore {
@@ -579,19 +669,6 @@ resource "kintone_app" "fixture" {
 			}
 			return
 		}
-		if failure == "field_acl" && after {
-			// The final ACL was accepted, but neither deployment status nor
-			// live identity establishes whether deployment was submitted.
-			// Never guess or re-submit a possibly unknown deployment.
-			run(1, "apply", "-auto-approve")
-			run(0, "destroy", "-auto-approve")
-			mu.Lock()
-			defer mu.Unlock()
-			if spaceCreates != 1 || appCreates != 1 || deploys != 0 || inserts != 0 || deletes != 1 || space != nil {
-				t.Error("uncertain deployment was retried or cleanup failed")
-			}
-			return
-		}
 		// No manual untaint: only configuration resource is tainted. App ID is
 		// retained by the separate space owner, and retry reconciles readback.
 		run(0, "apply", "-auto-approve")
@@ -638,12 +715,16 @@ resource "kintone_app" "fixture" {
 		beforeWrites := writes
 		originalPending := preview["record"]
 		fullRestore := strings.HasSuffix(t.Name(), "restore_deployed_and_roster")
-		deployRetry := strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_unknown")
+		deployRetry := strings.HasSuffix(t.Name(), "restore_deploy_processing") || strings.HasSuffix(t.Name(), "restore_deploy_lost")
 		enableRestore := strings.HasSuffix(t.Name(), "restore_enable_after_play")
 		if fullRestore || deployRetry {
 			liveName = "Changed"
 			name = liveName
 			liveRevision++
+			// Somebody also replaced the panel and deployed it.
+			files["other"] = &mockFile{"panel.js", []byte("alert(2);")}
+			liveScripts = []string{liveScripts[0], "other"}
+			scripts = liveScripts
 			live["field"] = json.RawMessage(`[]`)
 			preview["field"] = live["field"]
 			liveRevision++
@@ -666,6 +747,12 @@ resource "kintone_app" "fixture" {
 		} else if strings.HasSuffix(t.Name(), "restore_app_deleted_first") {
 			appExists, deployed = false, false
 		} else {
+			if strings.HasSuffix(t.Name(), "restore_deployed_with_saved_draft") {
+				// Deployed once, then saved twice without deploying.
+				live["record"] = json.RawMessage(`[]`)
+				liveRevision = revision + 1
+				revision = liveRevision + 1
+			}
 			unrelatedPending = true
 			revision++
 		}
@@ -684,50 +771,46 @@ resource "kintone_app" "fixture" {
 			}
 			return
 		}
-		if strings.HasSuffix(t.Name(), "restore_unrelated_preview_refused") || strings.HasSuffix(t.Name(), "restore_app_deleted_first") {
+		if strings.HasSuffix(t.Name(), "restore_app_deleted_first") {
 			run(2, "plan", "-detailed-exitcode")
 			run(1, "apply", "-auto-approve")
 			mu.Lock()
 			if writes != beforeWrites {
-				t.Error("unrelated preview was rewritten")
+				t.Error("a deleted app was written to")
 			}
 			mu.Unlock()
-			// Do not repair or deploy unrelated preview; direct destroy must
-			// still reach the independently verified owning-space lifecycle.
 		} else {
 			run(2, "plan", "-detailed-exitcode")
 			if deployRetry {
 				run(1, "apply", "-auto-approve")
-				if strings.HasSuffix(t.Name(), "restore_deploy_unknown") {
-					run(1, "apply", "-auto-approve")
-					mu.Lock()
-					if deploys != 2 {
-						t.Error("unknown deployment was submitted again")
-					}
-					mu.Unlock()
-					run(0, "destroy", "-auto-approve")
-					mu.Lock()
-					defer mu.Unlock()
-					if space != nil || appExists || deletes != 1 {
-						t.Error("unknown deployment safe cleanup mismatch")
-					}
-					return
-				}
 			}
 			run(0, "apply", "-auto-approve")
 			run(0, "plan", "-detailed-exitcode")
 			mu.Lock()
+			if len(liveScripts) != 2 || string(files[liveScripts[1]].content) != "// 20\nalert(a);" {
+				t.Error("JavaScript not restored")
+			}
 			if string(preview["record"]) != string(originalPending) {
 				t.Error("pending ACL not restored")
 			}
 			if fullRestore || deployRetry {
-				if deploys != 2 || updates != 1 || inserts != 2 || recordDeletes != 1 || len(records) != 2 || liveName != "Fixture app" {
+				wantDeploys := 2
+				if strings.HasSuffix(t.Name(), "restore_deploy_lost") {
+					wantDeploys = 3
+				}
+				if deploys != wantDeploys || updates != 1 || inserts != 2 || recordDeletes != 1 || len(records) != 2 || liveName != "Fixture app" {
 					t.Error("restoration mismatch")
 				}
 			} else if enableRestore {
 				if updates != 1 || deploys != 1 || inserts != 1 || recordDeletes != 0 {
 					t.Error("explicit opt-in did not restore on same apply")
 				}
+			} else if strings.HasSuffix(t.Name(), "restore_deployed_with_saved_draft") {
+				if reverts != 1 || deploys != 2 || unrelatedPending || string(live["record"]) == `[]` || updates+recordDeletes != 0 {
+					t.Error("saved draft was published or the deployed change stayed")
+				}
+			} else if want := map[bool]int{true: 1}[strings.HasSuffix(t.Name(), "restore_unrelated_preview_discarded")]; reverts != want {
+				t.Errorf("drafts discarded %d times, want %d", reverts, want)
 			} else if deploys != 1 || updates != 0 || inserts != 1 || recordDeletes != 0 {
 				t.Error("preview-only restoration deployed or mutated records")
 			}
@@ -744,6 +827,9 @@ resource "kintone_app" "fixture" {
 	mu.Lock()
 	if spaceCreates != 1 || appCreates != 1 || deploys != 1 || inserts != 1 || liveRevision+1 != revision || string(live["record"]) == string(preview["record"]) {
 		t.Error("managed lifecycle duplicated creation/deploy/roster or lost pending ACL")
+	}
+	if len(liveScripts) != 2 || files[liveScripts[0]].name != "lib.js" || string(files[liveScripts[1]].content) != "// 20\nalert(a);" {
+		t.Error("JavaScript is not live, or in another order")
 	}
 	if deleteManually {
 		appExists = false
@@ -773,4 +859,55 @@ resource "kintone_app" "fixture" {
 		t.Fatalf("cleanup mismatch: deletes=%d want %d", deletes, wantDeletes)
 	}
 }
+
+type mockFile struct {
+	name    string
+	content []byte
+}
+
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+// mockTitleField follows real kintone: while the choice is automatic, the
+// record title moves from the record number to the first text field.
+func mockTitleField(fields json.RawMessage) map[string]string {
+	var properties map[string]struct{ Type string }
+	_ = json.Unmarshal(fields, &properties)
+	code := "record_number"
+	for name, f := range properties {
+		if f.Type == "SINGLE_LINE_TEXT" {
+			code = name
+		}
+	}
+	return map[string]string{"selectionMode": "AUTO", "code": code}
+}
+
+// mockWithEveryone follows real kintone: a saved permission list that leaves
+// out everyone is read back with them last and without any right.
+func mockWithEveryone(t *testing.T, kind string, rights json.RawMessage) []map[string]any {
+	t.Helper()
+	list := []map[string]any{}
+	if json.Unmarshal(rights, &list) != nil {
+		t.Error("invalid rights")
+	}
+	everyone := func(denied map[string]any) map[string]any {
+		denied["entity"] = map[string]any{"type": "GROUP", "code": "everyone"}
+		denied["includeSubs"] = false
+		return denied
+	}
+	switch kind {
+	case "app":
+		if len(list) > 0 {
+			list = append(list, everyone(map[string]any{"appEditable": false, "recordViewable": false, "recordAddable": false, "recordEditable": false, "recordDeletable": false, "recordImportable": false, "recordExportable": false}))
+		}
+	case "record", "field":
+		denied := map[string]any{"viewable": false, "editable": false, "deletable": false}
+		if kind == "field" {
+			denied = map[string]any{"accessibility": "NONE"}
+		}
+		for _, row := range list {
+			entities, _ := row["entities"].([]any)
+			row["entities"] = append(entities, everyone(denied))
+		}
+	}
+	return list
+}

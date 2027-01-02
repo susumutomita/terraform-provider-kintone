@@ -23,6 +23,7 @@ type ManagedAppSpec struct {
 	RecordRights      []RecordRight
 	FieldRights       []FieldRight
 	Records           []map[string]ManagedFieldValue
+	Scripts           []Script
 	Pending           *PendingACL
 }
 type FormField struct {
@@ -134,6 +135,9 @@ func ValidateManagedAppSpec(s ManagedAppSpec) error {
 	if err := validateManagedAdministrator(s); err != nil {
 		return err
 	}
+	if err := validateScripts(s.Scripts); err != nil {
+		return err
+	}
 	known := map[string]FormField{}
 	for _, f := range s.Fields {
 		if !validFixtureText(f.Code) || !validFixtureText(f.Label) || strings.HasPrefix(f.Code, "$") {
@@ -231,7 +235,7 @@ func ValidateManagedAppSpec(s ManagedAppSpec) error {
 		if err != nil {
 			return err
 		}
-		if bytes.Equal(current, pending) {
+		if equalACL(s.Pending.Kind, current, pending) {
 			return errors.New("pending ACL must differ from deployed ACL")
 		}
 		switch s.Pending.Kind {
@@ -323,10 +327,19 @@ func (c *Client) createAppInSpace(ctx context.Context, s ManagedAppSpec) (string
 	_ = json.Unmarshal(r.Revision, &rev)
 	return string(r.App), string(rev), nil
 }
+
+// sentRequired is the required flag to write. kintone radio buttons always
+// hold a value, so their flag is fixed.
+func sentRequired(f FormField) bool { return f.Required || f.Type == "RADIO_BUTTON" }
+
+// requiredMatches ignores the flag of radio buttons, which is not a choice.
+func requiredMatches(got *bool, f FormField) bool {
+	return f.Type == "RADIO_BUTTON" || got != nil && *got == f.Required
+}
 func fieldProperties(fields []FormField) map[string]any {
 	out := map[string]any{}
 	for _, f := range fields {
-		p := map[string]any{"type": f.Type, "code": f.Code, "label": f.Label, "required": f.Required}
+		p := map[string]any{"type": f.Type, "code": f.Code, "label": f.Label, "required": sentRequired(f)}
 		if f.Type == "SINGLE_LINE_TEXT" {
 			p["unique"] = f.Unique
 		} else {
@@ -389,7 +402,7 @@ func (c *Client) managedACL(ctx context.Context, id, kind string, preview bool) 
 	if err := validateRights(r.Rights); err != nil {
 		return nil, err
 	}
-	return r.Rights, nil
+	return NormalizeManagedACL(kind, r.Rights)
 }
 func NormalizeManagedACL(kind string, raw json.RawMessage) (json.RawMessage, error) {
 	switch kind {
@@ -398,11 +411,17 @@ func NormalizeManagedACL(kind string, raw json.RawMessage) (json.RawMessage, err
 		if json.Unmarshal(raw, &r) != nil || r == nil {
 			return nil, errors.New("invalid record rights response")
 		}
+		for i := range r {
+			r[i].Entities = withoutLast(r[i].Entities, RecordPermission{Entity: everyone})
+		}
 		return json.Marshal(r)
 	case "field":
 		var r []FieldRight
 		if json.Unmarshal(raw, &r) != nil || r == nil {
 			return nil, errors.New("invalid field rights response")
+		}
+		for i := range r {
+			r[i].Entities = withoutLast(r[i].Entities, FieldPermission{Entity: everyone, Accessibility: "NONE"})
 		}
 		return json.Marshal(r)
 	default:
@@ -442,10 +461,6 @@ func (c *Client) ReadManagedApp(ctx context.Context, id string, s ManagedSpace, 
 		if err != nil {
 			return o, err
 		}
-		p, err = NormalizeManagedACL(pendingKind, p)
-		if err != nil {
-			return o, err
-		}
 		o.Pending = &PendingACL{Kind: pendingKind, Rights: p}
 	}
 	return o, nil
@@ -461,7 +476,7 @@ func (c *Client) verifyManagedDefinition(ctx context.Context, id string, s Manag
 	if err != nil {
 		return err
 	}
-	if !equalAppRights(o.Rights, s.Rights) {
+	if !EqualAppRights(o.Rights, s.Rights) {
 		return errors.New("deployed app ACL differs")
 	}
 	if err := c.verifyManagedFields(ctx, id, s.Fields); err != nil {
@@ -470,12 +485,8 @@ func (c *Client) verifyManagedDefinition(ctx context.Context, id string, s Manag
 	if o.Name != s.Name || o.Description != s.Description {
 		return errors.New("deployed app settings differ")
 	}
-	for _, pair := range [][2]any{{o.RecordRights, s.RecordRights}, {o.FieldRights, s.FieldRights}} {
-		a, _ := json.Marshal(pair[0])
-		b, _ := json.Marshal(pair[1])
-		if !bytes.Equal(a, b) {
-			return errors.New("deployed permission readback differs")
-		}
+	if !equalACL("record", canonicalValue(o.RecordRights), canonicalValue(s.RecordRights)) || !equalACL("field", canonicalValue(o.FieldRights), canonicalValue(s.FieldRights)) {
+		return errors.New("deployed permission readback differs")
 	}
 	if pending && s.Pending != nil {
 		want, _ := NormalizeManagedACL(s.Pending.Kind, s.Pending.Rights)
@@ -582,12 +593,15 @@ func validateManagedAdministrator(s ManagedAppSpec) error {
 	// The creator's direct user entry or CREATOR must be first to preserve
 	// ordered precedence. Other entities may have more restrictive grants.
 	owner := rights[0]
-	if !((owner.Entity.Type == "USER" && owner.Entity.Code == s.Space.Identity.Creator) || (owner.Entity.Type == "CREATOR" && owner.Entity.Code == "")) || !owner.AppEditable || len(s.Records) > 0 && (!owner.RecordViewable || !owner.RecordAddable) {
-		return errors.New("first managed app ACL entry must preserve creator management and initial-record read/add rights")
+	if !((owner.Entity.Type == "USER" && owner.Entity.Code == s.Space.Identity.Creator) || (owner.Entity.Type == "CREATOR" && owner.Entity.Code == "")) || !owner.AppEditable || !owner.RecordViewable && !owner.RecordAddable || len(s.Records) > 0 && (!owner.RecordViewable || !owner.RecordAddable) {
+		// Get App, which establishes ownership, needs view or add rights even without records.
+		return errors.New("first managed app ACL entry must preserve creator management, record view or add, and both for initial records")
 	}
 	return nil
 }
-func equalAppRights(a, b json.RawMessage) bool {
+
+// EqualAppRights compares two app permission lists by what they allow.
+func EqualAppRights(a, b json.RawMessage) bool {
 	type permission struct {
 		Entity           Entity `json:"entity"`
 		IncludeSubs      bool   `json:"includeSubs"`
@@ -603,7 +617,19 @@ func equalAppRights(a, b json.RawMessage) bool {
 	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil || x == nil || y == nil {
 		return false
 	}
-	return slices.Equal(x, y)
+	none := permission{Entity: everyone}
+	return slices.Equal(withoutLast(x, none), withoutLast(y, none))
+}
+
+// kintone lists everyone last, without any right, in each permission list that
+// leaves them out. Both forms mean the same, so comparisons drop that entry.
+var everyone = Entity{Type: "GROUP", Code: "everyone"}
+
+func withoutLast[T comparable](list []T, last T) []T {
+	if n := len(list); n > 0 && list[n-1] == last {
+		return list[:n-1]
+	}
+	return list
 }
 func (c *Client) verifyManagedFields(ctx context.Context, id string, fields []FormField) error {
 	if len(fields) == 0 {
@@ -627,7 +653,7 @@ func (c *Client) verifyManagedFields(ctx context.Context, id string, fields []Fo
 	}
 	for _, f := range fields {
 		v, ok := r.Properties[f.Code]
-		if !ok || v.Code != f.Code || v.Type != f.Type || v.Label != f.Label || v.Required == nil || *v.Required != f.Required {
+		if !ok || v.Code != f.Code || v.Type != f.Type || v.Label != f.Label || !requiredMatches(v.Required, f) {
 			return errors.New("deployed field readback differs")
 		}
 		if f.Type == "SINGLE_LINE_TEXT" {

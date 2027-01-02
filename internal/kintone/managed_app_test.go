@@ -85,6 +85,10 @@ func TestInitialMutationPlanRejectsUnsafeOrInvalidSpec(t *testing.T) {
 		func(s *ManagedAppSpec) { s.Fields[0].Unique = false },
 		func(s *ManagedAppSpec) { s.Rights = json.RawMessage(`[]`) },
 		func(s *ManagedAppSpec) { s.Fields[0].Code = "system" },
+		func(s *ManagedAppSpec) {
+			s.Records = nil
+			s.Rights = json.RawMessage(`[{"entity":{"type":"USER","code":"operator"},"appEditable":true}]`)
+		},
 	} {
 		s := fixtureManagedSpec()
 		change(&s)
@@ -108,5 +112,14 @@ func TestRecoverRosterRequiresExactPositiveProof(t *testing.T) {
 		if v.want && (err != nil || !reflect.DeepEqual(ids, []string{"10"})) || !v.want && err == nil {
 			t.Fatalf("recovery %v err %v", ids, err)
 		}
+	}
+}
+
+// kintone keeps radio buttons required, whatever the configuration leaves out.
+func TestRadioButtonRequiredFlagIsFixed(t *testing.T) {
+	f := FormField{Type: "RADIO_BUTTON", Code: "size", Label: "Size", Options: []string{"S", "M"}}
+	sent := fieldProperties([]FormField{f})["size"].(map[string]any)
+	if sent["required"] != true || !matchConfiguredField(canonicalValue(sent), f) {
+		t.Fatalf("radio button cannot be confirmed: %v", sent)
 	}
 }

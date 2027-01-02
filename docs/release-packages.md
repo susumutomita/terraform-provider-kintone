@@ -48,8 +48,7 @@ for both platforms) using an explicit provider installation configuration with
 no direct-registry fallback. The ordinary Package check CI and release
 preparation also check the installed amd64 provider schema with a checksum-pinned
 Terraform CLI. They never configure a real tenant or run plan/apply/destroy.
-ARM64 execution on actual ARM64 hardware and real kintone acceptance remain
-unconfirmed.
+ARM64 execution on actual ARM64 hardware remains unconfirmed.
 
 ## Use the packed mirror
 

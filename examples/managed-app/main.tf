@@ -42,7 +42,8 @@ resource "kintone_app" "fixture" {
   {type="CHECK_BOX",code="tags",label="Tags",options=["a","b"]}
  ])
  managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])
- record_rights_json = jsonencode([{filterCond="category = \"one\"",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}])
+ desktop_js_json = jsonencode([{name="panel.js",content=file("${path.module}/panel.js")}]) # needs a kintone administrator
+ record_rights_json = jsonencode([{filterCond="category in (\"one\")",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}])
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code=var.operator_login},accessibility="WRITE"}]}])
- pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code=var.operator_login},viewable=true}]}]})
+ pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category in (\"two\")",entities=[{entity={type="USER",code=var.operator_login},viewable=true}]}]})
 }

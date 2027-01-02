@@ -8,7 +8,7 @@ Experimental, unofficial Terraform Plugin Framework provider for **an existing d
 
 `kintone_space` creates a normal space from a template, defaults to private, reads its name/privacy/explicit members, and supports scoped updates. Deletion requires `delete_on_destroy = true` and an identity recorded by this resource at create time. Importing an existing space is not supported.
 
-This is **not yet a complete TenkaCloud exercise**: record/field ACLs, participant provisioning, per-user grading and TenkaCloud integration are not implemented. Optional creation-only text fields and synthetic fixture records are experimental. No real kintone acceptance tests have been run.
+This is **not yet a complete TenkaCloud exercise**: record/field ACLs, participant provisioning, per-user grading and TenkaCloud integration are not implemented. Optional creation-only text fields and synthetic fixture records are experimental. What was checked against real kintone is listed under the restoration notes below.
 
 ## Safety and ownership
 
@@ -78,7 +78,7 @@ This is an unofficial community prototype, not a Cybozu product or an endorsed i
 
 Source code is available under the MIT license. Dependencies retain their respective licenses; see THIRD_PARTY_NOTICES.md. This repository does not distribute the Terraform CLI or vendored dependency source/binaries.
 
-No Terraform Registry release or signed binary distribution exists yet. `susumutomita/kintone` is the development source address. Before a release, add generated Registry documentation, signed release artifacts, supported platform verification and real-tenant acceptance tests. A future source-address change requires coordinated configuration and state migration; repository transfer alone does not migrate Registry consumers.
+The provider is not in the Terraform Registry. GitHub Releases hold unsigned Linux packages for a [local mirror](docs/release-packages.md). `susumutomita/kintone` is the development source address. Before a Registry release, add generated Registry documentation, signed artifacts and supported platform verification. A future source-address change requires coordinated configuration and state migration; repository transfer alone does not migrate Registry consumers.
 
 ## Pending settings and concurrency
 
@@ -115,7 +115,7 @@ See `examples/space/main.tf` for a generic configuration with deletion opt-in. R
 - [Space members](https://kintone.dev/en/docs/kintone/rest-api/spaces/get-space-members/)
 - [Delete space](https://cybozu.dev/ja/kintone/docs/rest-api/spaces/delete-space/)
 
-Phase 1 has local TLS mock and resource-state tests. Real kintone and complete app lifecycle are unverified. No production tenant should be used for testing.
+Phase 1 has local TLS mock and resource-state tests. An existing app managed this way was not checked against real kintone. No production tenant should be used for testing.
 
 ## Managed app in a private space (phase 2)
 
@@ -145,6 +145,12 @@ app and ordinary space mode are unchanged. An owned-app space must remain privat
 - `managed_records_json`: synthetic records only, each field object has a
   `value` string or string array for checkbox/multi-select. A configured
   unique text key on every record is required for retry without duplicates.
+- `desktop_js_json`: ordered list of [JavaScript files](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-customization/),
+  each with a `name` ending in `.js` and its `content` (at most 30 files of
+  512 KiB). It is the app's complete customization, for all users on desktop.
+  The provisioning user must be a kintone administrator to change it. Contents
+  are in the state and readable by every user of the app, so never put a
+  secret there. All of it lives in `internal/kintone/customization.go`.
 - `pending_acl_json`: null or object with `kind` ("record" or "field") and
   `rights`. It is saved last and never automatically deployed.
 
@@ -175,18 +181,11 @@ recorded space/app IDs, exact origin and creation history; only after
 independent confirmation and cleanup should the maintainer reconcile the
 state and start a new disposable space. Do not blindly remove state, import
 an existing app, or retry an uncertain create. A revision sequence that
-does not match one revision per recognized write, unknown pending edits,
-or a fully configured preview with no positively identified deployment
-status also stops. In particular, if the last field ACL write succeeds but
-its response is lost and deployment status is unavailable, the next apply
-cannot establish whether a deployment was submitted. It must not deploy
-again. A maintainer should inspect the exact owned app ID, preview revision,
-and actual deployment status in the admin UI. If confirmed already deployed,
-retry against that same identity; if confirmed not deployed and the entire
-preview is the intended configuration, the maintainer may explicitly deploy
-it once and retry. If either cannot be established, leave the recorded
-identity alone or destroy the positively verified dedicated space; do not
-force app replacement. Verify response/visibility semantics against real
+does not match one revision per recognized write, or unknown pending edits
+before the first deployment, also stops. A lost deployment response does
+not: the next apply waits until no deployment is running, and submits the
+same revision again only if the app is still not live and the whole preview
+reads back as the configured one. Verify response/visibility semantics against real
 kintone before enabling this on a rehearsal tenant. A failed parent delete
 without acknowledgement and an ambiguous 404 likewise require inspection.
 
@@ -202,13 +201,20 @@ including an unconditional fallback, and direct write in every configured
 field ACL. A unique text key identifies each record.
 
 A subsequent ordinary plan reports drift categories; apply restores the
-declared deployed name/description and three ACL types, then reconciles
+declared deployed name/description, three ACL types and JavaScript, then reconciles
 the visible roster by unique key. It updates/deletes only exact observed
 record IDs and revisions in the verified owned app, inserts missing keys,
-and restores the intentional pending ACL last. Preview-only repairs never
-deploy. It refuses unexplained pending revisions before any deployment,
-unexpected fields, unrelated pending general settings, ownership mismatch,
-duplicate keys, incomplete readback and rosters exceeding 100 visible records.
+and restores the intentional pending ACL last. An empty list removes every
+visible record. Rows to remove go first, so that their unique values are
+free. Preview-only repairs never deploy.
+
+Settings that somebody saved without updating the app are never published.
+When the preview holds changes to fields or other settings, or more saved
+revisions than its visible differences explain, they are discarded first with
+[`revert`](https://kintone.dev/en/docs/kintone/rest-api/apps/deploy-app-settings/),
+and the preview must read back equal to the live app. It refuses deployed
+field changes, ownership mismatch, duplicate keys, incomplete readback and
+rosters exceeding 100 visible records.
 Already deployed unrelated settings are preserved. Managed field schema
 changes are not restored. To avoid deleting actual participant data, use this
 mode only for dedicated disposable synthetic exercises. The total count is
@@ -224,15 +230,18 @@ through the normal parent-owned cascade and inventory checks; a moved app
 or unverified parent stops. A 404 alone does not prove absence.
 
 A failed restoration retains the owned identity. An uncertain submitted
-deployment is checked against its recorded revision: wait if PROCESSING,
-accept SUCCESS only on matching live readback, retry only after FAIL/CANCEL
-with the exact unchanged target; unknown status stops. Retry only after checking
-the recorded stage and observed revisions; an unexplained revision or
-unconfirmed deployment may require a maintainer to inspect the exact preview
-and deployment status as above. It does not automatically redeploy unknown
-changes. JavaScript is not part of this step. Mock tests and ordinary
-Terraform CLI acceptance test the local contract only; actual tenant
-revision increments, effective ACLs and visibility semantics remain unverified.
+deployment is settled by the next apply: it waits while one is running, goes
+on if the live app reads back as the recorded revision, and submits that
+revision again only if the preview is still exactly the same.
+Mock tests and ordinary
+Terraform CLI acceptance test the local contract only. Checked against real
+kintone on 2027-01-02, with Terraform 1.14.3: creation of a private space and
+its app with JavaScript, an empty plan afterwards, restoration after deployed
+permission changes, a deleted record and saved drafts, and destruction of the
+space together with its app. A user who is not a member of the private space
+cannot read the app, even when everyone may view it. Not checked against real
+kintone: an interrupted or failed run, and JavaScript as it shows on the
+screen.
 
 ## Maintainer-only real tenant acceptance
 
