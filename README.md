@@ -116,3 +116,80 @@ See `examples/space/main.tf` for a generic configuration with deletion opt-in. R
 - [Delete space](https://cybozu.dev/ja/kintone/docs/rest-api/spaces/delete-space/)
 
 Phase 1 has local TLS mock and resource-state tests. Real kintone and complete app lifecycle are unverified. No production tenant should be used for testing.
+
+## Managed app in a private space (phase 2)
+
+The approved lifecycle separates app identity creation from initialization.
+Use `kintone_space.app_name` for the optional **one** app in a newly created,
+private, explicitly disposable space (`delete_on_destroy = true`).
+The space resource owns the app's creation and deletion boundary; it preserves
+the acknowledged app ID and initial preview metadata/revision in
+`app_reference_json`. Reference that computed value from the existing
+`kintone_app.managed_app_json`, which now initializes/configures that app
+without creating another app. This explicitly differs from the original
+single-resource plan in Issue #5; Terraform Core can taint a failed Create
+and replace the configuration resource without discarding the space-owned
+app identity. See [examples/managed-app/main.tf](examples/managed-app/main.tf).
+The earlier draft-only managed_space_json and allow_checkpoint_resume
+attributes are replaced; they were never released. The default standalone
+app and ordinary space mode are unchanged. An owned-app space must remain private; a request to make it public is rejected before any remote write. Explicitly disabling deletion later remains possible and prevents destruction.
+
+- `managed_fields_json`: ordered array of objects with `type`, `code`,
+  `label`, optional `required`, `unique` (text only), and `options` (ordered
+  choice labels). SINGLE_LINE_TEXT, DROP_DOWN, RADIO_BUTTON, CHECK_BOX and
+  MULTI_SELECT. Radio defaults to the first configured choice.
+- `rights`: complete ordered deployed app ACL. First entry must preserve the
+  provisioning creator’s management access and initial record read/add rights.
+- `record_rights_json`: ordered [record ACL](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-record-permissions/) including filterCond.
+- `field_rights_json`: ordered [field ACL](https://kintone.dev/en/docs/kintone/rest-api/apps/settings/update-field-permissions/).
+- `managed_records_json`: synthetic records only, each field object has a
+  `value` string or string array for checkbox/multi-select. A configured
+  unique text key on every record is required for retry without duplicates.
+- `pending_acl_json`: null or object with `kind` ("record" or "field") and
+  `rights`. It is saved last and never automatically deployed.
+
+Normal setup is one Terraform apply. A failed configuration retains the
+separate space-owned app identity. The next apply retries configuration on
+that identity, not app creation. The provider recognizes the exact known
+prefix of initial settings/fields/ACLs using readback and revision, avoids
+repeating completed writes and recognizes an already deployed app. A
+positively matched roster is reused; an empty returned roster may submit the
+initial atomic insert, and a unique field prevents duplicate keys. Partial
+or nonmatching data is refused. The provider refuses unfamiliar preview
+settings/revisions, not knowingly publishing unrelated edits.
+
+One destroy drops the configuration state (no remote app deletion), then the
+owning space deletes its created private space and confirms both known app
+and space disappear. If deletion was acknowledged but confirmation fails,
+that acknowledgement and the IDs stay in state for another destroy. A
+positively observed unrelated app vetoes deletion. An empty visible app list
+does not prove absence of unpublished or hidden apps: the dedicated template
+and space must contain no unrelated/imported apps. Never use the managed mode
+for a shared or previously imported space.
+
+**Conservative stop cases.** A lost or invalid response from space or app
+creation (or failure to establish an initial preview baseline) remains an
+uncertain identity in the parent state. Terraform does not automatically
+drop or replace it, including on destroy. Ask the maintainer to inspect the
+recorded space/app IDs, exact origin and creation history; only after
+independent confirmation and cleanup should the maintainer reconcile the
+state and start a new disposable space. Do not blindly remove state, import
+an existing app, or retry an uncertain create. A revision sequence that
+does not match one revision per recognized write, unknown pending edits,
+or a fully configured preview with no positively identified deployment
+status also stops. In particular, if the last field ACL write succeeds but
+its response is lost and deployment status is unavailable, the next apply
+cannot establish whether a deployment was submitted. It must not deploy
+again. A maintainer should inspect the exact owned app ID, preview revision,
+and actual deployment status in the admin UI. If confirmed already deployed,
+retry against that same identity; if confirmed not deployed and the entire
+preview is the intended configuration, the maintainer may explicitly deploy
+it once and retry. If either cannot be established, leave the recorded
+identity alone or destroy the positively verified dedicated space; do not
+force app replacement. Verify response/visibility semantics against real
+kintone before enabling this on a rehearsal tenant. A failed parent delete
+without acknowledgement and an ambiguous 404 likewise require inspection.
+
+JavaScript and post-play drift restoration are later steps. Mock tests and
+ordinary real Terraform CLI acceptance test the local contract only; the
+actual tenant is not used by this implementation.

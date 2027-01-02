@@ -32,4 +32,4 @@ jobs:
           unzip -q "$dir/terraform.zip" terraform -d "$dir"
           go build -o "$dir/terraform-provider-kintone" .
           KINTONE_TEST_TERRAFORM="$dir/terraform" KINTONE_TEST_PROVIDER="$dir/terraform-provider-kintone" \
-            go test -race ./internal/provider -run '^TestTerraformSpaceCLI$' -count=1 -v
+            go test -race ./internal/provider -run '^TestTerraform(SpaceCLI|ManagedAppCLI)$' -count=1 -v

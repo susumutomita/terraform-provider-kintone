@@ -281,9 +281,14 @@ func (c *Client) configureAtRevision(ctx context.Context, id, name, description 
 	if !revisionPattern.MatchString(string(revision.Revision)) {
 		return errors.New("ACL update response omitted revision; inspect pending settings before retrying")
 	}
+	return c.deployAtRevision(ctx, id, string(revision.Revision))
+}
+
+func (c *Client) deployAtRevision(ctx context.Context, id, revision string) error {
+	var err error
 	ctx, cancel := context.WithTimeout(ctx, c.deployTimeout)
 	defer cancel()
-	if err = c.do(ctx, "POST", "/k/v1/preview/app/deploy.json", nil, map[string]any{"apps": []map[string]string{{"app": id, "revision": string(revision.Revision)}}}, nil); err != nil {
+	if err = c.do(ctx, "POST", "/k/v1/preview/app/deploy.json", nil, map[string]any{"apps": []map[string]string{{"app": id, "revision": revision}}}, nil); err != nil {
 		return err
 	}
 	for {
