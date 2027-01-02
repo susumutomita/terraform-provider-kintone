@@ -28,7 +28,13 @@ type APIError struct {
 	Code       string
 }
 
+// errorCode is the form of the codes kintone documents, such as GAIA_IQ03.
+var errorCode = regexp.MustCompile(`^[A-Z]{2,8}_[A-Z]{2}[0-9]{2}$`)
+
 func (e *APIError) Error() string {
+	if errorCode.MatchString(e.Code) {
+		return fmt.Sprintf("kintone API returned HTTP %d (%s)", e.StatusCode, e.Code)
+	}
 	return fmt.Sprintf("kintone API returned HTTP %d", e.StatusCode)
 }
 

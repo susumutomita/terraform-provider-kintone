@@ -146,6 +146,23 @@ func sameRawMap(a, b map[string]json.RawMessage) bool {
 	}
 	return true
 }
+
+// sameSettings leaves out which field is the record title while kintone picks
+// it: that follows from the form and changes when a field is added.
+func sameSettings(a, b map[string]json.RawMessage) bool {
+	return sameRawMap(withoutAutoTitle(a), withoutAutoTitle(b))
+}
+func withoutAutoTitle(settings map[string]json.RawMessage) map[string]json.RawMessage {
+	var title struct {
+		Mode string `json:"selectionMode"`
+	}
+	if json.Unmarshal(settings["titleField"], &title) != nil || title.Mode != "AUTO" {
+		return settings
+	}
+	out := cloneRawMap(settings)
+	out["titleField"] = canonicalValue(title)
+	return out
+}
 func cloneRawMap(a map[string]json.RawMessage) map[string]json.RawMessage {
 	out := map[string]json.RawMessage{}
 	for k, v := range a {
@@ -161,7 +178,7 @@ func expectedSettings(base AppBaseline, s ManagedAppSpec) map[string]json.RawMes
 }
 func equalACL(kind string, a, b json.RawMessage) bool {
 	if kind == "app" {
-		return equalAppRights(a, b)
+		return EqualAppRights(a, b)
 	}
 	x, e := NormalizeManagedACL(kind, a)
 	y, e2 := NormalizeManagedACL(kind, b)
@@ -190,7 +207,7 @@ func InitialMutationPlan(base AppBaseline, s ManagedAppSpec) ([]string, error) {
 		}
 		steps = append(steps, "fields_added")
 	}
-	if !sameRawMap(base.Settings, expectedSettings(base, s)) {
+	if !sameSettings(base.Settings, expectedSettings(base, s)) {
 		steps = append(steps, "settings_saved")
 	}
 	if !equalACL("app", base.AppACL, s.Rights) {
@@ -294,7 +311,7 @@ func MatchInitialPrefix(base, got AppBaseline, s ManagedAppSpec, steps []string,
 	if applied["settings_saved"] {
 		settings = expectedSettings(base, s)
 	}
-	if !sameRawMap(settings, got.Settings) {
+	if !sameSettings(settings, got.Settings) {
 		return 0, errors.New("preview settings differ from initialization prefix")
 	}
 	a, r, f := base.AppACL, base.RecordACL, base.FieldACL

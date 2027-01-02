@@ -296,6 +296,12 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 			if fail(stage, false) {
 				return
 			}
+			if strings.Contains(string(body["rights"]), `category = `) {
+				// A drop-down takes only "in" and "not in" in a condition.
+				w.WriteHeader(400)
+				reply(map[string]string{"code": "GAIA_IQ03"})
+				return
+			}
 			preview[kind] = body["rights"]
 			next(stage)
 		case "POST /k/v1/preview/app/deploy.json":
@@ -378,13 +384,13 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				notVisible()
 				return
 			}
-			reply(map[string]string{"name": liveName, "description": liveDescription, "revision": strconv.Itoa(liveRevision)})
+			reply(map[string]any{"name": liveName, "description": liveDescription, "titleField": mockTitleField(liveFields), "revision": strconv.Itoa(liveRevision)})
 		case "GET /k/v1/preview/app/settings.json":
 			if !appExists {
 				notVisible()
 				return
 			}
-			settings := map[string]string{"name": name, "description": description, "revision": strconv.Itoa(revision)}
+			settings := map[string]any{"name": name, "description": description, "titleField": mockTitleField(fields), "revision": strconv.Itoa(revision)}
 			if unrelatedPending {
 				settings["theme"] = "changed"
 			}
@@ -394,13 +400,15 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 				notVisible()
 				return
 			}
-			reply(map[string]any{"rights": live[strings.Split(r.URL.Path, "/")[3]], "revision": strconv.Itoa(liveRevision)})
+			kind := strings.Split(r.URL.Path, "/")[3]
+			reply(map[string]any{"rights": mockWithEveryone(t, kind, live[kind]), "revision": strconv.Itoa(liveRevision)})
 		case "GET /k/v1/preview/app/acl.json", "GET /k/v1/preview/record/acl.json", "GET /k/v1/preview/field/acl.json":
 			if !appExists {
 				notVisible()
 				return
 			}
-			reply(map[string]any{"rights": preview[strings.Split(r.URL.Path, "/")[4]], "revision": strconv.Itoa(revision)})
+			kind := strings.Split(r.URL.Path, "/")[4]
+			reply(map[string]any{"rights": mockWithEveryone(t, kind, preview[kind]), "revision": strconv.Itoa(revision)})
 		case "GET /k/v1/preview/app/form/fields.json":
 			if !appExists {
 				notVisible()
@@ -560,9 +568,9 @@ resource "kintone_app" "fixture" {
  ])
  managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])
  desktop_js_json = jsonencode([{name="lib.js",content="var a = 1;"},{name="panel.js",content="// ${kintone_space.fixture.id}\nalert(a);"}])
- record_rights_json = jsonencode([{filterCond="category = \"one\"",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true}]}])
+ record_rights_json = jsonencode([{filterCond="category in (\"one\")",entities=[{entity={type="USER",code="operator"},viewable=true,editable=true}]}])
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code="operator"},accessibility="WRITE"}]}])
- pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
+ pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category in (\"two\")",entities=[{entity={type="USER",code="operator"},viewable=true}]}]})
 }
 `
 	if restore {
@@ -858,3 +866,48 @@ type mockFile struct {
 }
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+// mockTitleField follows real kintone: while the choice is automatic, the
+// record title moves from the record number to the first text field.
+func mockTitleField(fields json.RawMessage) map[string]string {
+	var properties map[string]struct{ Type string }
+	_ = json.Unmarshal(fields, &properties)
+	code := "record_number"
+	for name, f := range properties {
+		if f.Type == "SINGLE_LINE_TEXT" {
+			code = name
+		}
+	}
+	return map[string]string{"selectionMode": "AUTO", "code": code}
+}
+
+// mockWithEveryone follows real kintone: a saved permission list that leaves
+// out everyone is read back with them last and without any right.
+func mockWithEveryone(t *testing.T, kind string, rights json.RawMessage) []map[string]any {
+	t.Helper()
+	list := []map[string]any{}
+	if json.Unmarshal(rights, &list) != nil {
+		t.Error("invalid rights")
+	}
+	everyone := func(denied map[string]any) map[string]any {
+		denied["entity"] = map[string]any{"type": "GROUP", "code": "everyone"}
+		denied["includeSubs"] = false
+		return denied
+	}
+	switch kind {
+	case "app":
+		if len(list) > 0 {
+			list = append(list, everyone(map[string]any{"appEditable": false, "recordViewable": false, "recordAddable": false, "recordEditable": false, "recordDeletable": false, "recordImportable": false, "recordExportable": false}))
+		}
+	case "record", "field":
+		denied := map[string]any{"viewable": false, "editable": false, "deletable": false}
+		if kind == "field" {
+			denied = map[string]any{"accessibility": "NONE"}
+		}
+		for _, row := range list {
+			entities, _ := row["entities"].([]any)
+			row["entities"] = append(entities, everyone(denied))
+		}
+	}
+	return list
+}

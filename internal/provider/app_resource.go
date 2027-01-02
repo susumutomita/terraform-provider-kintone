@@ -340,11 +340,13 @@ func (r *AppResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	for _, v := range rs {
 		ms = append(ms, rightModel{Type: types.StringValue(v.Entity.Type), Code: types.StringValue(v.Entity.Code), IncludeSubs: types.BoolValue(v.IncludeSubs), AppEditable: types.BoolValue(v.AppEditable), View: types.BoolValue(v.View), Add: types.BoolValue(v.Add), Edit: types.BoolValue(v.Edit), Delete: types.BoolValue(v.Delete), Import: types.BoolValue(v.Import), Export: types.BoolValue(v.Export)})
 	}
-	var ds diag.Diagnostics
-	m.Rights, ds = types.ListValueFrom(ctx, rightType(), ms)
-	resp.Diagnostics.Append(ds...)
-	if resp.Diagnostics.HasError() {
-		return
+	// The recorded list stays when the observed one means the same.
+	if recorded, ds := payload(ctx, m); ds.HasError() || !kintone.EqualAppRights(recorded, raw) {
+		m.Rights, ds = types.ListValueFrom(ctx, rightType(), ms)
+		resp.Diagnostics.Append(ds...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	m.Name = types.StringValue(name)
 	m.Description = types.StringValue(description)

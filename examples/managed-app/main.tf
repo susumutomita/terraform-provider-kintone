@@ -43,7 +43,7 @@ resource "kintone_app" "fixture" {
  ])
  managed_records_json = jsonencode([{title={value="sample"},category={value="one"},tags={value=["a"]}}])
  desktop_js_json = jsonencode([{name="panel.js",content=file("${path.module}/panel.js")}]) # needs a kintone administrator
- record_rights_json = jsonencode([{filterCond="category = \"one\"",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}])
+ record_rights_json = jsonencode([{filterCond="category in (\"one\")",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}, {filterCond="",entities=[{entity={type="USER",code=var.operator_login},viewable=true,editable=true,deletable=true}]}])
  field_rights_json = jsonencode([{code="title",entities=[{entity={type="USER",code=var.operator_login},accessibility="WRITE"}]}])
- pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category = \"two\"",entities=[{entity={type="USER",code=var.operator_login},viewable=true}]}]})
+ pending_acl_json = jsonencode({kind="record",rights=[{filterCond="category in (\"two\")",entities=[{entity={type="USER",code=var.operator_login},viewable=true}]}]})
 }
