@@ -28,7 +28,7 @@ func enabledManaged(m appModel) bool {
 	return m.ManagedSpace.IsUnknown() || jsonValue(m.ManagedSpace, "null") != "null"
 }
 func hasManagedConfig(m appModel) bool {
-	return jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
+	return m.RestoreAfterPlay.ValueBool() || jsonValue(m.ManagedFields, "[]") != "[]" || jsonValue(m.ManagedRecords, "[]") != "[]" || jsonValue(m.RecordRights, "[]") != "[]" || jsonValue(m.FieldRights, "[]") != "[]" || jsonValue(m.PendingACL, "null") != "null"
 }
 func decodeManaged(v types.String, fallback string, out any) error {
 	if v.IsUnknown() {
@@ -87,6 +87,9 @@ func managedSpec(m appModel, rights json.RawMessage) (kintone.ManagedAppSpec, er
 		}
 	}
 	err = kintone.ValidateManagedAppSpec(s)
+	if err == nil && m.RestoreAfterPlay.ValueBool() {
+		err = kintone.ValidateRestoreSpec(s)
+	}
 	return s, err
 }
 func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json.RawMessage, resp *resource.CreateResponse) {
@@ -133,6 +136,12 @@ func (r *AppResource) createManaged(ctx context.Context, m appModel, rights json
 	}
 }
 func normalizeManagedDefaults(m *appModel) {
+	if m.RestoreAfterPlay.IsNull() {
+		m.RestoreAfterPlay = types.BoolValue(false)
+	}
+	if m.ManagedDrift.IsNull() {
+		m.ManagedDrift = types.StringValue("[]")
+	}
 	for _, f := range []struct {
 		v        *types.String
 		fallback string

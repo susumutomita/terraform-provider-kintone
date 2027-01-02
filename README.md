@@ -190,6 +190,46 @@ force app replacement. Verify response/visibility semantics against real
 kintone before enabling this on a rehearsal tenant. A failed parent delete
 without acknowledgement and an ambiguous 404 likewise require inspection.
 
-JavaScript and post-play drift restoration are later steps. Mock tests and
-ordinary real Terraform CLI acceptance test the local contract only; the
-actual tenant is not used by this implementation.
+## Restore a dedicated exercise app after play (phase 3)
+
+Set `restore_after_play = true` on the managed app configuration resource.
+The default remains false (no post-play restoration). The example enables
+this opt-in. Stop the exercise and participant writes before applying again.
+It declares the complete disposable synthetic roster, not merely a subset.
+The provisioning principal must retain direct app record edit/delete
+permissions, direct view/edit/delete in every configured deployed record ACL
+including an unconditional fallback, and direct write in every configured
+field ACL. A unique text key identifies each record.
+
+A subsequent ordinary plan reports drift categories; apply restores the
+declared deployed name/description and three ACL types, then reconciles
+the visible roster by unique key. It updates/deletes only exact observed
+record IDs and revisions in the verified owned app, inserts missing keys,
+and restores the intentional pending ACL last. Preview-only repairs never
+deploy. It refuses unexplained pending revisions before any deployment,
+unexpected fields, unrelated pending general settings, ownership mismatch,
+duplicate keys, incomplete readback and rosters exceeding 100 visible records.
+Already deployed unrelated settings are preserved. Managed field schema
+changes are not restored. To avoid deleting actual participant data, use this
+mode only for dedicated disposable synthetic exercises. The total count is
+visibility-scoped; it does not prove there are no records hidden from the
+provisioning principal. Confirm effective live privileges before resetting in
+a real rehearsal tenant; never use this mode for shared apps or customer data.
+
+A blocked restoration reports a warning and a drift difference in plan;
+apply refuses before any restorative write. This is not a successful reset.
+A previously known app that is now not visible is not recreated. If its
+dedicated parent is still positively verified, destroy may proceed only
+through the normal parent-owned cascade and inventory checks; a moved app
+or unverified parent stops. A 404 alone does not prove absence.
+
+A failed restoration retains the owned identity. An uncertain submitted
+deployment is checked against its recorded revision: wait if PROCESSING,
+accept SUCCESS only on matching live readback, retry only after FAIL/CANCEL
+with the exact unchanged target; unknown status stops. Retry only after checking
+the recorded stage and observed revisions; an unexplained revision or
+unconfirmed deployment may require a maintainer to inspect the exact preview
+and deployment status as above. It does not automatically redeploy unknown
+changes. JavaScript is not part of this step. Mock tests and ordinary
+Terraform CLI acceptance test the local contract only; actual tenant
+revision increments, effective ACLs and visibility semantics remain unverified.
