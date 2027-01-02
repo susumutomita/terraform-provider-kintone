@@ -72,7 +72,7 @@ kintone は説明文を HTML として返します。文字列の正規化によ
 
 ## Distribution and license
 
-[Linux ZIP packaging and filesystem mirror](docs/release-packages.md) describes the maintainer-only draft release workflow and its local verification.
+[Linux ZIP packaging and filesystem mirror](docs/release-packages.md) describes the maintainer-only release workflow and its local verification.
 
 This is an unofficial community prototype, not a Cybozu product or an endorsed integration. kintone is a Cybozu product; product names identify API compatibility only. No affiliation, partnership or transfer agreement is implied.
 

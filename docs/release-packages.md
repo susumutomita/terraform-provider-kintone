@@ -17,18 +17,16 @@ license and third-party notices. Go version is fixed by `go.mod`; the workflow
 pins official actions by full commit SHA and verifies downloaded Go modules.
 The binaries are built with CGO disabled; no Terraform CLI is bundled.
 
-## Maintainer-only release preparation
+## Releasing (maintainer only)
 
-After reviewing all implementation and acceptance results, a maintainer may
-choose a canonical existing version tag (`vMAJOR.MINOR.PATCH`) whose commit is
-already reachable from main and manually run **Release (draft only)** at that
-tag. The workflow verifies the tag, runs tests, packages both targets and checks
-the same archives using a local Terraform mirror. A separate step with limited
-GitHub release-write permission attaches those unchanged files to a **new
-draft** GitHub Release; it does not create a tag, overwrite an existing release,
-or publish the draft. A maintainer reviews it and publishes only when approved.
-Ordinary PR/push checks have read-only permissions and cannot invoke release.
-No release or tag has been created by this change.
+After reviewing the implementation and acceptance results, a maintainer
+publishes a GitHub Release with a new `vMAJOR.MINOR.PATCH` tag on a commit of
+main. That starts **Release packages**: it verifies the tag, runs the tests,
+builds both targets and checks the same archives using a local Terraform
+mirror. A separate step with limited GitHub release-write permission then
+attaches the unchanged files to that release. It never creates a tag or
+replaces a file. Until it ends, some minutes later, the release has no
+packages; if it fails, it stays without them. PRs and pushes cannot start it.
 
 ## Local verification without releasing
 
