@@ -232,8 +232,13 @@ deployment is settled by the next apply: it waits while one is running, goes
 on if the live app reads back as the recorded revision, and submits that
 revision again only if the preview is still exactly the same.
 Mock tests and ordinary
-Terraform CLI acceptance test the local contract only; actual tenant
-revision increments (also after a revert), effective ACLs and visibility semantics remain unverified.
+Terraform CLI acceptance test the local contract only. Checked once against
+real kintone, on 2027-01-02, through the API and without this provider: an app
+administrator outside the administrators group can deploy a settings change on
+an app that holds JavaScript, one settings write adds one revision, `revert`
+sets the preview revision back to the live one, and `file.json` returns the
+JavaScript. Uploading JavaScript, spaces, revision increments of the other
+writes, effective ACLs and visibility semantics remain unverified.
 
 ## Maintainer-only real tenant acceptance
 

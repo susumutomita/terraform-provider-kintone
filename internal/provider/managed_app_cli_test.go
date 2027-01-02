@@ -306,7 +306,7 @@ func runManagedLifecycle(t *testing.T, failure string, after, deleteManually, fa
 					preview[k] = v
 				}
 				unrelatedPending = false
-				revision++
+				revision = liveRevision
 				reply(map[string]any{})
 				return
 			}
