@@ -1,0 +1,91 @@
+name: Release (draft only)
+# A maintainer must deliberately dispatch this workflow on an existing version
+# tag. Neither PRs, ordinary pushes nor tag pushes start it.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: provider-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-and-check:
+    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify existing release tag targets merged history
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test and build the distribution packages
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go mod download
+          go mod verify
+          go test -race ./...
+          go vet ./...
+          go build ./...
+          bash scripts/package-release.sh "$RELEASE_TAG" "$RUNNER_TEMP/provider-packages"
+          bash scripts/check-packages-in-ci.sh "$RELEASE_TAG" "$RUNNER_TEMP/provider-packages"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: provider-packages
+          path: ${{ runner.temp }}/provider-packages/
+          if-no-files-found: error
+          retention-days: 7
+  draft-release:
+    needs: build-and-check
+    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Do not check out or execute provider source with a write token.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: provider-packages
+          path: ${{ runner.temp }}/provider-packages
+      - name: Attach the tested packages to a new draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PACKAGE_DIRECTORY: ${{ runner.temp }}/provider-packages
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          # Check that the remote tag has not moved after build. No tag creation.
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" == "$GITHUB_SHA" ]]
+          version=${RELEASE_TAG#v}
+          cd "$PACKAGE_DIRECTORY"
+          amd64="terraform-provider-kintone_${version}_linux_amd64.zip"
+          arm64="terraform-provider-kintone_${version}_linux_arm64.zip"
+          for path in "$amd64" "$arm64" SHA256SUMS; do
+            [[ -f "$path" && ! -L "$path" ]]
+          done
+          sha256sum "$amd64" "$arm64" | cmp - SHA256SUMS
+          # No clobber, no new tag, no publication: maintainer reviews the draft.
+          gh release create "$RELEASE_TAG" "$amd64" "$arm64" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$RELEASE_TAG" --notes "Linux provider packages for a Terraform filesystem mirror. Experimental; no Terraform Registry publication."
