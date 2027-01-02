@@ -95,10 +95,11 @@ func TestTerraformMaintainerAcceptance(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, terraform, args...)
 		cmd.Dir = dir
-		// Do not forward unrelated credentials, CLI overrides, proxy
-		// settings or debug logging options. The provider needs only its
-		// three documented credential variables and ordinary process basics.
-		for _, key := range []string{"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "KINTONE_BASE_URL", "KINTONE_USERNAME", "KINTONE_PASSWORD"} {
+		// Do not forward unrelated credentials, CLI overrides or debug
+		// logging options. The provider needs only its three documented
+		// credential variables, ordinary process basics and, where the
+		// network has one, the HTTPS proxy.
+		for _, key := range []string{"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "NO_PROXY", "KINTONE_BASE_URL", "KINTONE_USERNAME", "KINTONE_PASSWORD"} {
 			if value, ok := os.LookupEnv(key); ok {
 				cmd.Env = append(cmd.Env, key+"="+value)
 			}
