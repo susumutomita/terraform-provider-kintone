@@ -8,7 +8,7 @@ Experimental, unofficial Terraform Plugin Framework provider for **an existing d
 
 `kintone_space` creates a normal space from a template, defaults to private, reads its name/privacy/explicit members, and supports scoped updates. Deletion requires `delete_on_destroy = true` and an identity recorded by this resource at create time. Importing an existing space is not supported.
 
-This is **not yet a complete TenkaCloud exercise**: record/field ACLs, participant provisioning, per-user grading and TenkaCloud integration are not implemented. Optional creation-only text fields and synthetic fixture records are experimental. No real kintone acceptance tests have been run.
+This is **not yet a complete TenkaCloud exercise**: record/field ACLs, participant provisioning, per-user grading and TenkaCloud integration are not implemented. Optional creation-only text fields and synthetic fixture records are experimental. What was checked against real kintone is listed under the restoration notes below.
 
 ## Safety and ownership
 
@@ -113,7 +113,7 @@ See `examples/space/main.tf` for a generic configuration with deletion opt-in. R
 - [Space members](https://kintone.dev/en/docs/kintone/rest-api/spaces/get-space-members/)
 - [Delete space](https://cybozu.dev/ja/kintone/docs/rest-api/spaces/delete-space/)
 
-Phase 1 has local TLS mock and resource-state tests. Real kintone and complete app lifecycle are unverified. No production tenant should be used for testing.
+Phase 1 has local TLS mock and resource-state tests. An existing app managed this way was not checked against real kintone. No production tenant should be used for testing.
 
 ## Managed app in a private space (phase 2)
 
@@ -232,13 +232,14 @@ deployment is settled by the next apply: it waits while one is running, goes
 on if the live app reads back as the recorded revision, and submits that
 revision again only if the preview is still exactly the same.
 Mock tests and ordinary
-Terraform CLI acceptance test the local contract only. Checked once against
-real kintone, on 2027-01-02, through the API and without this provider: an app
-administrator outside the administrators group can deploy a settings change on
-an app that holds JavaScript, one settings write adds one revision, `revert`
-sets the preview revision back to the live one, and `file.json` returns the
-JavaScript. Uploading JavaScript, spaces, revision increments of the other
-writes, effective ACLs and visibility semantics remain unverified.
+Terraform CLI acceptance test the local contract only. Checked against real
+kintone on 2027-01-02, with Terraform 1.14.3: creation of a private space and
+its app with JavaScript, an empty plan afterwards, restoration after deployed
+permission changes, a deleted record and saved drafts, and destruction of the
+space together with its app. A user who is not a member of the private space
+cannot read the app, even when everyone may view it. Not checked against real
+kintone: an interrupted or failed run, and JavaScript as it shows on the
+screen.
 
 ## Maintainer-only real tenant acceptance
 
