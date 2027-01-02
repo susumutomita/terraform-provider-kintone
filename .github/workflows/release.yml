@@ -1,8 +1,9 @@
-name: Release (draft only)
-# A maintainer must deliberately dispatch this workflow on an existing version
-# tag. Neither PRs, ordinary pushes nor tag pushes start it.
+name: Release packages
+# A maintainer publishes a GitHub Release with a new version tag. This builds,
+# tests and attaches the packages. Neither PRs nor pushes start it.
 on:
-  workflow_dispatch:
+  release:
+    types: [published]
 permissions:
   contents: read
 concurrency:
@@ -10,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build-and-check:
-    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -53,9 +54,9 @@ jobs:
           path: ${{ runner.temp }}/provider-packages/
           if-no-files-found: error
           retention-days: 7
-  draft-release:
+  attach-packages:
     needs: build-and-check
-    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'susumutomita/terraform-provider-kintone' && github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -66,7 +67,7 @@ jobs:
         with:
           name: provider-packages
           path: ${{ runner.temp }}/provider-packages
-      - name: Attach the tested packages to a new draft release
+      - name: Attach the tested packages to the release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -85,7 +86,6 @@ jobs:
             [[ -f "$path" && ! -L "$path" ]]
           done
           sha256sum "$amd64" "$arm64" | cmp - SHA256SUMS
-          # No clobber, no new tag, no publication: maintainer reviews the draft.
-          gh release create "$RELEASE_TAG" "$amd64" "$arm64" SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "$RELEASE_TAG" --notes "Linux provider packages for a Terraform filesystem mirror. Experimental; no Terraform Registry publication."
+          # Without --clobber an attached file is never replaced.
+          gh release upload "$RELEASE_TAG" "$amd64" "$arm64" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY"
