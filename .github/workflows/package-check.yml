@@ -1,0 +1,35 @@
+name: Package check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and verify local mirror packages
+        run: |
+          set -euo pipefail
+          bash -n scripts/package-release.sh scripts/check-release-packages.sh scripts/check-packages-in-ci.sh
+          bash scripts/package-release.sh v0.0.1 "$RUNNER_TEMP/provider-packages"
+          bash scripts/check-packages-in-ci.sh v0.0.1 "$RUNNER_TEMP/provider-packages"
+      - name: Reject invalid version, existing destination and altered checksums
+        run: |
+          set -euo pipefail
+          if bash scripts/package-release.sh ../invalid "$RUNNER_TEMP/invalid-packages"; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/invalid-packages"
+          if bash scripts/package-release.sh v0.0.1 "$RUNNER_TEMP/provider-packages"; then exit 1; fi
+          if bash scripts/package-release.sh v00.0.1 "$RUNNER_TEMP/invalid-packages"; then exit 1; fi
+          cp -a "$RUNNER_TEMP/provider-packages" "$RUNNER_TEMP/altered-packages"
+          printf 'invalid checksum manifest\n' > "$RUNNER_TEMP/altered-packages/SHA256SUMS"
+          if bash scripts/check-release-packages.sh v0.0.1 "$RUNNER_TEMP/altered-packages" /bin/true; then exit 1; fi

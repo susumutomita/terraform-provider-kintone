@@ -72,6 +72,8 @@ kintone は説明文を HTML として返します。文字列の正規化によ
 
 ## Distribution and license
 
+[Linux ZIP packaging and filesystem mirror](docs/release-packages.md) describes the maintainer-only draft release workflow and its local verification.
+
 This is an unofficial community prototype, not a Cybozu product or an endorsed integration. kintone is a Cybozu product; product names identify API compatibility only. No affiliation, partnership or transfer agreement is implied.
 
 Source code is available under the MIT license. Dependencies retain their respective licenses; see THIRD_PARTY_NOTICES.md. This repository does not distribute the Terraform CLI or vendored dependency source/binaries.
